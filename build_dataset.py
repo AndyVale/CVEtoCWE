@@ -9,6 +9,7 @@ import random
 import re
 import subprocess
 import sys
+from collections import Counter
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from pathlib import Path
 from typing import Any, Iterable
@@ -119,6 +120,48 @@ def ensure_repository_is_current(repo: Path) -> None:
     raise DatasetError(
         f"The local branch in {repo} has diverged from its upstream. "
         "Resolve the checkout before building the dataset."
+    )
+
+
+def is_git_checkout(repo: Path) -> bool:
+    result = run_git(repo, "rev-parse", "--is-inside-work-tree", check=False)
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def find_local_cve_repo(repo_option: Path | None, *, updating: bool) -> Path:
+    """Find a local CVE List V5-shaped directory without requiring Git metadata."""
+    if repo_option is not None:
+        candidates = [repo_option.expanduser().resolve()]
+        git_candidates = candidates
+    else:
+        bases = []
+        for base in (SCRIPT_DIR, Path.cwd()):
+            resolved_base = base.resolve()
+            if resolved_base not in bases:
+                bases.append(resolved_base)
+
+        named_candidates = [base / "cvelistV5" for base in bases]
+        direct_candidates = bases
+        candidates = named_candidates + direct_candidates
+        git_candidates = named_candidates
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if (candidate / "cves").is_dir():
+            return candidate
+
+    if updating:
+        for candidate in git_candidates:
+            if candidate.is_dir() and is_git_checkout(candidate):
+                return candidate
+
+    locations = ", ".join(str(path) for path in candidates)
+    raise DatasetError(
+        "Could not find a local cvelistV5 directory containing a 'cves' folder. "
+        f"Searched: {locations}. Pass --cve-repo to its parent directory."
     )
 
 
@@ -273,6 +316,184 @@ def split_counts(
     return counts[0], counts[1], counts[2]
 
 
+def proportional_counts(total: int, weights: list[Decimal]) -> list[int]:
+    weight_total = sum(weights, Decimal(0))
+    if total == 0 or weight_total == 0:
+        return [0] * len(weights)
+    expected = [Decimal(total) * weight / weight_total for weight in weights]
+    counts = [int(value.to_integral_value(rounding=ROUND_FLOOR)) for value in expected]
+    remaining = total - sum(counts)
+    order = sorted(range(len(weights)), key=lambda i: (-(expected[i] - counts[i]), i))
+    for index in order[:remaining]:
+        counts[index] += 1
+    return counts
+
+
+def balanced_partition_indices(
+    frame: pd.DataFrame,
+    percentages: tuple[Decimal, Decimal, Decimal],
+    split_sizes: tuple[int, int, int],
+    seed: int,
+) -> tuple[list[list[int]], list[str]]:
+    """Assign CVEs to fixed-size splits while meeting per-CWE count targets."""
+    row_labels = [set(value) for value in frame["cwe-ids-list"].tolist()]
+    supports: Counter[str] = Counter(
+        label for labels in row_labels for label in labels
+    )
+    total = len(row_labels)
+    active_splits = [index for index, size in enumerate(split_sizes) if size > 0]
+    if total == 0:
+        return [[], [], []], []
+    if not active_splits:
+        raise DatasetError("Cannot balance a non-empty dataset across empty splits.")
+
+    weights = [
+        percentages[index] if index in active_splits else Decimal(0)
+        for index in range(3)
+    ]
+    targets: dict[str, list[int]] = {}
+    for label, support in supports.items():
+        quota = proportional_counts(support, weights)
+        if support >= len(active_splits):
+            # Give every non-empty split at least one example of this label.
+            for missing in active_splits:
+                if quota[missing] != 0:
+                    continue
+                donors = [index for index in active_splits if quota[index] > 1]
+                if not donors:
+                    break
+                donor = max(donors, key=lambda index: (quota[index], weights[index], -index))
+                quota[donor] -= 1
+                quota[missing] += 1
+        else:
+            # Spread scarce labels across as many requested splits as possible.
+            quota = [0, 0, 0]
+            preferred = sorted(active_splits, key=lambda index: (-weights[index], index))
+            for index in preferred[:support]:
+                quota[index] = 1
+        targets[label] = quota
+
+    rng = random.Random(seed)
+    tie_order = list(range(total))
+    rng.shuffle(tie_order)
+    tie_rank = {row_index: rank for rank, row_index in enumerate(tie_order)}
+    remaining = set(range(total))
+    remaining_label_counts = supports.copy()
+    assigned_by_label = {label: [0, 0, 0] for label in supports}
+    remaining_capacity = list(split_sizes)
+    assignments = [-1] * total
+
+    while remaining:
+        available_labels = [
+            label for label, count in remaining_label_counts.items() if count > 0
+        ]
+        selected_label = min(
+            available_labels,
+            key=lambda label: (
+                remaining_label_counts[label],
+                supports[label],
+                int(label.split("-")[1]),
+            ),
+        ) if available_labels else None
+
+        if selected_label is None:
+            candidates = sorted(remaining, key=tie_rank.__getitem__)
+        else:
+            candidates = [
+                index for index in remaining if selected_label in row_labels[index]
+            ]
+            candidates.sort(key=lambda index: (
+                -sum(
+                    1 / max(remaining_label_counts[label], 1)
+                    for label in sorted(
+                        row_labels[index], key=lambda value: int(value.split("-")[1])
+                    )
+                ),
+                tie_rank[index],
+            ))
+
+        if not candidates:
+            raise DatasetError("Could not assign all CVEs while balancing CWE labels.")
+
+        for row_index in candidates:
+            if row_index not in remaining:
+                continue
+            possible_splits = [
+                index for index, capacity in enumerate(remaining_capacity) if capacity > 0
+            ]
+            if not possible_splits:
+                raise DatasetError("Split capacities were exhausted before all CVEs were assigned.")
+
+            row_label_order = sorted(
+                row_labels[row_index], key=lambda value: int(value.split("-")[1])
+            )
+
+            def split_score(split_index: int) -> tuple[float, float, float]:
+                primary = 0
+                if selected_label is not None:
+                    primary = (
+                        targets[selected_label][split_index]
+                        - assigned_by_label[selected_label][split_index]
+                    )
+                secondary = sum(
+                    max(
+                        0,
+                        targets[label][split_index]
+                        - assigned_by_label[label][split_index],
+                    ) / supports[label]
+                    for label in row_label_order
+                )
+                capacity_fraction = (
+                    remaining_capacity[split_index] / split_sizes[split_index]
+                )
+                return primary, secondary, capacity_fraction
+
+            scores = {index: split_score(index) for index in possible_splits}
+            best_score = max(scores.values())
+            best_splits = [index for index in possible_splits if scores[index] == best_score]
+            selected_split = rng.choice(best_splits)
+
+            assignments[row_index] = selected_split
+            remaining_capacity[selected_split] -= 1
+            remaining.remove(row_index)
+            for label in row_labels[row_index]:
+                remaining_label_counts[label] -= 1
+                assigned_by_label[label][selected_split] += 1
+
+    partitions = [[], [], []]
+    for row_index, split_index in enumerate(assignments):
+        partitions[split_index].append(row_index)
+    for partition in partitions:
+        partition.sort(key=tie_rank.__getitem__)
+
+    warnings: list[str] = []
+    split_names = ("train", "validation", "test")
+    for label in sorted(supports, key=lambda value: int(value.split("-")[1])):
+        actual = assigned_by_label[label]
+        quota = targets[label]
+        if supports[label] < len(active_splits):
+            actual_text = ", ".join(
+                f"{split_names[index]}={actual[index]}" for index in range(3)
+            )
+            warnings.append(
+                f"{label}: {supports[label]} CVEs available; at least {len(active_splits)} "
+                f"are needed to include it in every non-empty split (one per split). "
+                f"Assigned: {actual_text}."
+            )
+        elif actual != quota:
+            required_text = ", ".join(
+                f"{split_names[index]}={quota[index]}" for index in range(3)
+            )
+            actual_text = ", ".join(
+                f"{split_names[index]}={actual[index]}" for index in range(3)
+            )
+            warnings.append(
+                f"{label}: {supports[label]} CVEs available; balanced quota was "
+                f"{required_text}, but overlapping labels/capacities yielded {actual_text}."
+            )
+    return partitions, warnings
+
+
 def write_csv(path: Path, frame: pd.DataFrame) -> None:
     output = frame.loc[:, OUTPUT_COLUMNS].copy()
     output["cwe-ids-list"] = output["cwe-ids-list"].map(
@@ -288,8 +509,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "seeded train/validation/test CSV files."
         )
     )
-    parser.add_argument("--cve-repo", type=Path, default=SCRIPT_DIR / "cvelistV5",
-                        help="path to the cloned cvelistV5 Git repository (default: ./cvelistV5)")
+    parser.add_argument("--cve-repo", type=Path,
+                        help="path to a local cvelistV5 directory (the parent of 'cves')")
+    parser.add_argument("--update-cves", action="store_true",
+                        help="check the Git upstream and pull cvelistV5 if it is behind")
     parser.add_argument("--cwe-csv", type=Path, default=SCRIPT_DIR / "1003.csv",
                         help="fixed CWE-1003 CSV file (default: ./1003.csv)")
     parser.add_argument("--output-dir", type=Path, default=SCRIPT_DIR / "output",
@@ -302,6 +525,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="percentage assigned to validation; may be 0")
     parser.add_argument("--test-percentage", "--test-pct", dest="test_percentage",
                         type=percentage_arg, help="percentage assigned to test")
+    parser.add_argument("--enforce-balance", action="store_true",
+                        help="balance each CWE label across the non-empty splits")
     parser.add_argument("--keep-filtered", action="store_true",
                         help="also write output/filtered.csv before the split")
     return parser.parse_args(argv)
@@ -313,12 +538,13 @@ def main(argv: list[str] | None = None) -> int:
         percentages = resolve_percentages(
             args.train_percentage, args.validation_percentage, args.test_percentage
         )
-        repo = args.cve_repo.expanduser().resolve()
         csv_path = args.cwe_csv.expanduser().resolve()
         output_dir = args.output_dir.expanduser().resolve()
 
         allowed_cwes = load_view_cwes(csv_path)
-        ensure_repository_is_current(repo)
+        repo = find_local_cve_repo(args.cve_repo, updating=args.update_cves)
+        if args.update_cves:
+            ensure_repository_is_current(repo)
         cves_dir = repo / "cves"
         if not cves_dir.is_dir():
             raise DatasetError(f"CVE records directory does not exist: {cves_dir}")
@@ -339,20 +565,34 @@ def main(argv: list[str] | None = None) -> int:
 
         frame = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
         counts = split_counts(len(frame), percentages)
-        indices = list(range(len(frame)))
-        random.Random(args.seed).shuffle(indices)
-        shuffled = frame.iloc[indices].reset_index(drop=True)
         train_count, validation_count, test_count = counts
-        train_end = train_count
-        validation_end = train_count + validation_count
+
+        if args.enforce_balance:
+            partitions, balance_warnings = balanced_partition_indices(
+                frame, percentages, counts, args.seed
+            )
+            train_frame, validation_frame, test_frame = [
+                frame.iloc[indices].reset_index(drop=True) for indices in partitions
+            ]
+            for warning in balance_warnings:
+                print(f"warning: {warning}", file=sys.stderr)
+        else:
+            indices = list(range(len(frame)))
+            random.Random(args.seed).shuffle(indices)
+            shuffled = frame.iloc[indices].reset_index(drop=True)
+            train_end = train_count
+            validation_end = train_count + validation_count
+            train_frame = shuffled.iloc[:train_end]
+            validation_frame = shuffled.iloc[train_end:validation_end]
+            test_frame = shuffled.iloc[validation_end:]
 
         output_dir.mkdir(parents=True, exist_ok=True)
         if args.keep_filtered:
             write_csv(output_dir / "filtered.csv", frame)
 
-        write_csv(output_dir / "train.csv", shuffled.iloc[:train_end])
-        write_csv(output_dir / "validation.csv", shuffled.iloc[train_end:validation_end])
-        write_csv(output_dir / "test.csv", shuffled.iloc[validation_end:])
+        write_csv(output_dir / "train.csv", train_frame)
+        write_csv(output_dir / "validation.csv", validation_frame)
+        write_csv(output_dir / "test.csv", test_frame)
 
         print(f"Matched CVEs: {len(frame)}")
         print(f"Train: {train_count} ({percentages[0]}%)")
