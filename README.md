@@ -71,6 +71,52 @@ Pass `--cve-repo PATH` to use a particular checkout. The updater requires a Git
 checkout with an upstream branch configured and only performs a fast-forward
 update. The builder itself reads a local CVE directory and does not update it.
 
+## Generate synthetic examples
+
+The standalone augmentation command makes one isolated Chat Completions request
+for each in-view CWE below the threshold. It supplies that CWE's name,
+description, and up to five real descriptions for the same CWE. Classes without
+real examples use their CWE definition only. Requests are separated by 15
+seconds, and the generated examples are written to a new CSV in the `synthetic/`
+folder adjacent to the selected `cvelistV5/` checkout.
+
+The endpoint URL, model, thresholds, and output filename are explicit CLI
+arguments. For the Gemini OpenAI-compatible endpoint, an example invocation is:
+
+```sh
+uv run python build_dataset/data_augmentation.py \
+  --key "$GEMINI_API_KEY" \
+  --model gemini-3.1-flash-lite \
+  --base-url https://generativelanguage.googleapis.com/v1beta/openai/ \
+  --max-cwe-examples 10 \
+  --target-examples 50 \
+  --output-filename gemini_synthetic.csv
+```
+
+The API key is read from `--key` and is not written to the dataset or source
+files. The model must return exactly the number of descriptions needed to reach
+the target; the command rejects malformed or incomplete responses. It never
+reads other files in `synthetic/`, and it refuses to overwrite the requested
+output filename. The OpenAI SDK uses Gemini's documented Chat Completions
+compatibility endpoint ([Google documentation](https://ai.google.dev/gemini-api/docs/openai)).
+
+Generated rows use the existing three-column CSV schema and IDs such as
+`SCWE-79-000001`. To add one generated file to training only:
+
+```sh
+uv run python build_dataset/build_dataset.py \
+  --seed 42 \
+  --train-percentage 80 \
+  --validation-percentage 10 \
+  --test-percentage 10 \
+  --synthetic gemini_synthetic.csv
+```
+
+The builder resolves the name only within the adjacent `synthetic/` folder,
+validates the synthetic IDs and in-view CWE labels, and appends those rows to
+`train.csv` after splitting real CVEs. `validation.csv`, `test.csv`, and the
+optional `filtered.csv` contain real CVEs only.
+
 ## Run tests
 
 ```sh

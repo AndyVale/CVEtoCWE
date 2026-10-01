@@ -3,7 +3,10 @@ name = "cve-to-cwe-dataset"
 version = "0.1.0"
 description = "Build seeded train, validation, and test datasets from CVE List V5"
 requires-python = ">=3.10"
-dependencies = ["pandas>=2.0"]
+dependencies = [
+    "openai>=1.0.0",
+    "pandas>=2.0",
+]
 
 [tool.uv]
 package = false

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import csv
 import subprocess
 import sys
 import tempfile
@@ -72,9 +73,10 @@ class DatasetBuilderCliTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def run_builder(self, output: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
+    def run_builder(
+        self, output: Path, synthetic: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        command = [
                 sys.executable,
                 str(PROJECT_ROOT / "build_dataset" / "build_dataset.py"),
                 "--cve-repo", str(self.repo),
@@ -85,7 +87,11 @@ class DatasetBuilderCliTests(unittest.TestCase):
                 "--validation-percentage", "20",
                 "--test-percentage", "20",
                 "--keep-filtered",
-            ],
+            ]
+        if synthetic is not None:
+            command.extend(["--synthetic", synthetic])
+        return subprocess.run(
+            command,
             cwd=self.root,
             text=True,
             capture_output=True,
@@ -123,6 +129,31 @@ class DatasetBuilderCliTests(unittest.TestCase):
             (self.output / "train.csv").read_bytes(),
             (second_output / "train.csv").read_bytes(),
         )
+
+    def test_builder_appends_synthetic_rows_to_training_only(self) -> None:
+        synthetic_dir = self.repo.parent / "synthetic"
+        synthetic_dir.mkdir()
+        synthetic_path = synthetic_dir / "chosen.csv"
+        with synthetic_path.open("w", encoding="utf-8", newline="") as output_file:
+            writer = csv.writer(output_file, lineterminator="\n")
+            writer.writerow(["cve-id", "cve-description", "cwe-ids-list"])
+            writer.writerow(["SCWE-20-000001", "Synthetic input validation flaw.", '["CWE-20"]'])
+
+        result = self.run_builder(self.output, synthetic="chosen.csv")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        train = pd.read_csv(self.output / "train.csv")
+        validation = pd.read_csv(self.output / "validation.csv")
+        test = pd.read_csv(self.output / "test.csv")
+        filtered = pd.read_csv(self.output / "filtered.csv")
+        self.assertIn("SCWE-20-000001", set(train["cve-id"]))
+        self.assertFalse(validation["cve-id"].str.startswith("SCWE-").any())
+        self.assertFalse(test["cve-id"].str.startswith("SCWE-").any())
+        self.assertFalse(filtered["cve-id"].str.startswith("SCWE-").any())
+
+    def test_builder_rejects_synthetic_paths_outside_adjacent_folder(self) -> None:
+        result = self.run_builder(self.output, synthetic="../1003.csv")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must be a CSV filename, not a path", result.stderr)
 
     def test_balanced_split_spreads_supported_labels(self) -> None:
         frame = pd.DataFrame({

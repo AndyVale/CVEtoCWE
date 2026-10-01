@@ -19,14 +19,20 @@ from build_dataset.dataset.splitting import (
     resolve_percentages,
     split_counts,
 )
+from build_dataset.dataset.synthetic import load_synthetic_csv, resolve_synthetic_path
 
 
-def load_filtered_cves(repo: Path, csv_path: Path) -> pd.DataFrame:
+def load_filtered_cves(
+    repo: Path,
+    csv_path: Path,
+    allowed_cwes: set[str] | None = None,
+) -> pd.DataFrame:
     """Load CVE rows whose explicit labels intersect the CWE-1003 view."""
     cves_dir = repo / "cves"
     if not cves_dir.is_dir():
         raise DatasetError(f"CVE records directory does not exist: {cves_dir}")
-    allowed_cwes = load_view_cwes(csv_path)
+    if allowed_cwes is None:
+        allowed_cwes = load_view_cwes(csv_path)
 
     rows: list[dict[str, object]] = []
     for path in sorted(cves_dir.rglob("CVE-*.json")):
@@ -53,6 +59,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--cve-repo", type=Path,
                         help="path to a local cvelistV5 directory (the parent of 'cves')")
+    parser.add_argument("--synthetic", metavar="FILENAME",
+                        help="synthetic CSV filename from the adjacent synthetic/ directory")
     parser.add_argument("--cwe-csv", type=Path, default=PROJECT_ROOT / "1003.csv",
                         help="fixed CWE-1003 CSV file (default: ./1003.csv)")
     parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "output",
@@ -81,7 +89,12 @@ def main(argv: list[str] | None = None) -> int:
         output_dir = args.output_dir.expanduser().resolve()
 
         repo = find_local_cve_repo(args.cve_repo)
-        frame = load_filtered_cves(repo, csv_path)
+        allowed_cwes = load_view_cwes(csv_path)
+        frame = load_filtered_cves(repo, csv_path, allowed_cwes=allowed_cwes)
+        synthetic_frame = None
+        if args.synthetic is not None:
+            synthetic_path = resolve_synthetic_path(repo, args.synthetic)
+            synthetic_frame = load_synthetic_csv(synthetic_path, allowed_cwes)
         counts = split_counts(len(frame), percentages)
         train_count, validation_count, test_count = counts
 
@@ -108,12 +121,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.keep_filtered:
             write_csv(output_dir / "filtered.csv", frame)
 
+        if synthetic_frame is not None:
+            train_frame = pd.concat([train_frame, synthetic_frame], ignore_index=True)
+
         write_csv(output_dir / "train.csv", train_frame)
         write_csv(output_dir / "validation.csv", validation_frame)
         write_csv(output_dir / "test.csv", test_frame)
 
         print(f"Matched CVEs: {len(frame)}")
-        print(f"Train: {train_count} ({percentages[0]}%)")
+        if synthetic_frame is None:
+            print(f"Train: {train_count} ({percentages[0]}%)")
+        else:
+            print(f"Real train: {train_count} ({percentages[0]}%)")
+            print(f"Synthetic training examples: {len(synthetic_frame)}")
+            print(f"Train CSV rows: {len(train_frame)}")
         print(f"Validation: {validation_count} ({percentages[1]}%)")
         print(f"Test: {test_count} ({percentages[2]}%)")
         print(f"Dataset files: {output_dir}")
