@@ -9,6 +9,7 @@ import random
 import re
 import subprocess
 import sys
+import unicodedata
 from collections import Counter
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from pathlib import Path
@@ -19,6 +20,7 @@ import pandas as pd
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OUTPUT_COLUMNS = ["cve-id", "cve-description", "cwe-ids-list"]
+OFFICIAL_CVE_REPO_URL = "https://github.com/CVEProject/cvelistV5.git"
 CWE_CODE_RE = re.compile(r"\bCWE[-_ ]?(\d+)\b", re.IGNORECASE)
 CSV_CODE_RE = re.compile(r"\s*(?:CWE[-_ ]?)?(\d+)\s*\Z", re.IGNORECASE)
 
@@ -123,16 +125,45 @@ def ensure_repository_is_current(repo: Path) -> None:
     )
 
 
-def is_git_checkout(repo: Path) -> bool:
-    result = run_git(repo, "rev-parse", "--is-inside-work-tree", check=False)
-    return result.returncode == 0 and result.stdout.strip() == "true"
+def clone_official_cve_repo(target: Path) -> Path:
+    """Ask before cloning the official CVE List into the requested location."""
+    try:
+        answer = input(
+            f"No local cvelistV5 directory was found. Clone the official repository "
+            f"into {target}? [y/N]: "
+        )
+    except EOFError as exc:
+        raise DatasetError(
+            "No local cvelistV5 directory was found and interactive input is unavailable. "
+            "Run the command interactively or pass --cve-repo."
+        ) from exc
+
+    if answer.strip().lower() not in {"y", "yes"}:
+        raise DatasetError("Repository cloning declined; stopping.")
+
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise DatasetError(
+            f"Cannot clone into {target} because it already exists and is not empty. "
+            "Choose an empty destination with --cve-repo."
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Cloning official CVE List repository from {OFFICIAL_CVE_REPO_URL} ...")
+    result = subprocess.run(
+        ["git", "clone", OFFICIAL_CVE_REPO_URL, str(target)],
+        check=False,
+    )
+    if result.returncode:
+        raise DatasetError(f"git clone failed with exit code {result.returncode}.")
+    if not (target / "cves").is_dir():
+        raise DatasetError(f"Clone completed, but the expected directory is missing: {target / 'cves'}")
+    return target
 
 
-def find_local_cve_repo(repo_option: Path | None, *, updating: bool) -> Path:
+def find_local_cve_repo(repo_option: Path | None) -> Path:
     """Find a local CVE List V5-shaped directory without requiring Git metadata."""
     if repo_option is not None:
         candidates = [repo_option.expanduser().resolve()]
-        git_candidates = candidates
     else:
         bases = []
         for base in (SCRIPT_DIR, Path.cwd()):
@@ -143,7 +174,6 @@ def find_local_cve_repo(repo_option: Path | None, *, updating: bool) -> Path:
         named_candidates = [base / "cvelistV5" for base in bases]
         direct_candidates = bases
         candidates = named_candidates + direct_candidates
-        git_candidates = named_candidates
 
     seen: set[Path] = set()
     for candidate in candidates:
@@ -153,16 +183,14 @@ def find_local_cve_repo(repo_option: Path | None, *, updating: bool) -> Path:
         if (candidate / "cves").is_dir():
             return candidate
 
-    if updating:
-        for candidate in git_candidates:
-            if candidate.is_dir() and is_git_checkout(candidate):
-                return candidate
-
     locations = ", ".join(str(path) for path in candidates)
-    raise DatasetError(
-        "Could not find a local cvelistV5 directory containing a 'cves' folder. "
-        f"Searched: {locations}. Pass --cve-repo to its parent directory."
+    print(f"Could not find a local cvelistV5 directory. Searched: {locations}.")
+    target = (
+        repo_option.expanduser().resolve()
+        if repo_option is not None
+        else (SCRIPT_DIR / "cvelistV5").resolve()
     )
+    return clone_official_cve_repo(target)
 
 
 def _walk(node: Any) -> Iterable[dict[str, Any]]:
@@ -227,6 +255,26 @@ def extract_cve_id(record: dict[str, Any], path: Path) -> str:
     return path.stem
 
 
+def clean_description(value: str) -> str:
+    """Remove invisible controls and normalize unnecessary description spacing."""
+    text = unicodedata.normalize("NFC", value)
+    text = (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\x85", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+    text = "".join(
+        char for char in text
+        if char in "\n\t" or unicodedata.category(char) not in {"Cc", "Cf", "Cs"}
+    )
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.split("\n")]
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def extract_description(record: dict[str, Any]) -> str:
     containers = record.get("containers")
     cna = containers.get("cna") if isinstance(containers, dict) else None
@@ -239,9 +287,9 @@ def extract_description(record: dict[str, Any]) -> str:
             ]
             for description in candidates:
                 if str(description.get("lang", "")).lower().startswith("en"):
-                    return description["value"]
+                    return clean_description(description["value"])
             if candidates:
-                return candidates[0]["value"]
+                return clean_description(candidates[0]["value"])
 
     # Older CVE records may only provide a description in their legacy fields.
     for item in _walk(containers):
@@ -255,7 +303,7 @@ def extract_description(record: dict[str, Any]) -> str:
         if isinstance(entries, list):
             for entry in entries:
                 if isinstance(entry, dict) and isinstance(entry.get("value"), str):
-                    return entry["value"]
+                    return clean_description(entry["value"])
     return ""
 
 
@@ -541,13 +589,13 @@ def main(argv: list[str] | None = None) -> int:
         csv_path = args.cwe_csv.expanduser().resolve()
         output_dir = args.output_dir.expanduser().resolve()
 
-        allowed_cwes = load_view_cwes(csv_path)
-        repo = find_local_cve_repo(args.cve_repo, updating=args.update_cves)
+        repo = find_local_cve_repo(args.cve_repo)
         if args.update_cves:
             ensure_repository_is_current(repo)
         cves_dir = repo / "cves"
         if not cves_dir.is_dir():
             raise DatasetError(f"CVE records directory does not exist: {cves_dir}")
+        allowed_cwes = load_view_cwes(csv_path)
 
         rows: list[dict[str, Any]] = []
         for path in sorted(cves_dir.rglob("CVE-*.json")):

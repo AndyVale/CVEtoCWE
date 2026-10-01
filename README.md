@@ -7,7 +7,8 @@ metadata by default.
 Each output row has three columns:
 
 - `cve-id`
-- `cve-description`
+- `cve-description` — trimmed and normalized to remove invisible control/format
+  characters and collapse runs of three or more line breaks
 - `cwe-ids-list` — a JSON array containing only the matching CWE IDs
 
 Filtering to the IDs in `1003.csv` always applies. A CVE with both in-view and
@@ -40,8 +41,9 @@ sets validation to 0%. If all three are supplied, they must sum to 100.
 The defaults are a local `cvelistV5/` directory, `1003.csv`, and `output/`.
 Without `--cve-repo`, the command searches next to the script and in the current
 directory for a `cvelistV5/cves` directory (or a `cves` directory directly).
-It reports an error if none is found. Use `--cve-repo`, `--cwe-csv`, or
-`--output-dir` to change the paths.
+If none is found, it asks whether to clone the official CVE List into
+`cvelistV5/` next to the script. Answering no stops the command. Use
+`--cve-repo`, `--cwe-csv`, or `--output-dir` to change the paths.
 
 Pass `--update-cves` to check the source repository's configured Git upstream
 and run a fast-forward-only `git pull` when it is behind. This option requires
