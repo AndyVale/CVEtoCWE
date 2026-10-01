@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+
+from build_dataset.dataset.splitting import balanced_partition_indices
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def write_record(path: Path, cve_id: str, cwes: list[str], description: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "cveMetadata": {"cveId": cve_id},
+        "containers": {
+            "cna": {
+                "descriptions": [{"lang": "en", "value": description}],
+                "problemTypes": [
+                    {"descriptions": [{"lang": "en", "description": cwe} for cwe in cwes]}
+                ],
+            }
+        },
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+class DatasetBuilderCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.repo = self.root / "cvelistV5"
+        self.cwe_csv = self.root / "1003.csv"
+        self.output = self.root / "output"
+        self.cwe_csv.write_text(
+            "ID,CWE-ID,Name\n20,Improper Input Validation,Class\n"
+            "79,Cross-site Scripting,Class\n",
+            encoding="utf-8",
+        )
+        write_record(
+            self.repo / "cves" / "2026" / "CVE-2026-0001.json",
+            "CVE-2026-0001",
+            ["CWE-20"],
+            "  Improper input validation.\n\n\nMore detail.  ",
+        )
+        write_record(
+            self.repo / "cves" / "2026" / "CVE-2026-0002.json",
+            "CVE-2026-0002",
+            ["CWE-79"],
+            "Cross-site scripting in a web page.",
+        )
+        write_record(
+            self.repo / "cves" / "2026" / "CVE-2026-0003.json",
+            "CVE-2026-0003",
+            ["CWE-20", "CWE-999"],
+            "Input is accepted without validation.",
+        )
+        write_record(
+            self.repo / "cves" / "2026" / "CVE-2026-0004.json",
+            "CVE-2026-0004",
+            ["CWE-999"],
+            "Out-of-view weakness.",
+        )
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def run_builder(self, output: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(PROJECT_ROOT / "build_dataset" / "build_dataset.py"),
+                "--cve-repo", str(self.repo),
+                "--cwe-csv", str(self.cwe_csv),
+                "--output-dir", str(output),
+                "--seed", "42",
+                "--train-percentage", "60",
+                "--validation-percentage", "20",
+                "--test-percentage", "20",
+                "--keep-filtered",
+            ],
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_builder_cli_filters_and_writes_seeded_splits(self) -> None:
+        result = self.run_builder(self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Matched CVEs: 3", result.stdout)
+
+        filtered = pd.read_csv(self.output / "filtered.csv")
+        self.assertEqual(len(filtered), 3)
+        self.assertNotIn("CVE-2026-0004", set(filtered["cve-id"]))
+        dual_label = filtered.loc[filtered["cve-id"] == "CVE-2026-0003", "cwe-ids-list"].iloc[0]
+        self.assertEqual(json.loads(dual_label), ["CWE-20"])
+        normalized = filtered.loc[
+            filtered["cve-id"] == "CVE-2026-0001", "cve-description"
+        ].iloc[0]
+        self.assertEqual(normalized, "Improper input validation.\n\nMore detail.")
+
+        split_ids: list[str] = []
+        for name in ("train.csv", "validation.csv", "test.csv"):
+            frame = pd.read_csv(self.output / name)
+            self.assertEqual(
+                list(frame.columns), ["cve-id", "cve-description", "cwe-ids-list"]
+            )
+            split_ids.extend(frame["cve-id"].tolist())
+        self.assertCountEqual(split_ids, filtered["cve-id"].tolist())
+
+        second_output = self.root / "second-output"
+        repeated = self.run_builder(second_output)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(
+            (self.output / "train.csv").read_bytes(),
+            (second_output / "train.csv").read_bytes(),
+        )
+
+    def test_balanced_split_spreads_supported_labels(self) -> None:
+        frame = pd.DataFrame({
+            "cwe-ids-list": [["CWE-20"]] * 3 + [["CWE-79"]] * 3,
+        })
+        partitions, warnings = balanced_partition_indices(
+            frame,
+            (Decimal("34"), Decimal("33"), Decimal("33")),
+            (2, 2, 2),
+            seed=7,
+        )
+        self.assertEqual(warnings, [])
+        for indices in partitions:
+            labels = {label for index in indices for label in frame.iloc[index]["cwe-ids-list"]}
+            self.assertEqual(labels, {"CWE-20", "CWE-79"})
+
+
+class UpdateCveListCliTests(unittest.TestCase):
+    def test_update_cli_handles_local_upstream_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            remote = root / "remote.git"
+            repo = root / "cvelistV5"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Dataset Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "dataset-test@example.invalid"], check=True)
+            (repo / "cves").mkdir()
+            (repo / "cves" / ".keep").write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "push", "--set-upstream", "origin", "main"], check=True, capture_output=True)
+
+            contributor = root / "contributor"
+            subprocess.run(
+                ["git", "clone", "--branch", "main", str(remote), str(contributor)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(contributor), "config", "user.name", "Dataset Test"], check=True)
+            subprocess.run(["git", "-C", str(contributor), "config", "user.email", "dataset-test@example.invalid"], check=True)
+            (contributor / "cves" / "new-record.json").write_text("{}", encoding="utf-8")
+            subprocess.run(["git", "-C", str(contributor), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(contributor), "commit", "-m", "upstream update"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(contributor), "push", "origin", "main"], check=True, capture_output=True)
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(PROJECT_ROOT / "build_dataset" / "update_cvelist.py"),
+                    "--cve-repo", str(repo),
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Updating CVE repository", result.stdout)
+            self.assertTrue((repo / "cves" / "new-record.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

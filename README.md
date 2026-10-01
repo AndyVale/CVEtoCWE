@@ -1,10 +1,14 @@
 # CVE to CWE dataset
 
-This command reads CVE JSON records from a local `cvelistV5` directory and keeps
-CVEs with at least one CWE listed in `1003.csv`. It does not require Git
-metadata by default.
+The `build_dataset` package provides two commands for working with CVE List V5:
 
-Each output row has three columns:
+- `build_dataset/build_dataset.py` filters CVE records to the CWE IDs in
+  `1003.csv` and creates seeded train, validation, and test CSVs.
+- `build_dataset/update_cvelist.py` fetches the configured upstream and
+  fast-forwards a local CVE List checkout when it is behind.
+
+The builder does not require Git metadata unless you run the updater. Each
+dataset row has three columns:
 
 - `cve-id`
 - `cve-description` — trimmed and normalized to remove invisible control/format
@@ -12,21 +16,19 @@ Each output row has three columns:
 - `cwe-ids-list` — a JSON array containing only the matching CWE IDs
 
 Filtering to the IDs in `1003.csv` always applies. A CVE with both in-view and
-out-of-view CWE labels is retained with only its in-view labels.
-
-The split files are CSV. The CWE list column is encoded as JSON text inside
-each CSV cell. After reading the cell, a two-CWE value looks like this:
+out-of-view CWE labels is retained with only its in-view labels. The CWE list
+column is JSON text inside each CSV cell, for example:
 
 ```json
 ["CWE-20", "CWE-79"]
 ```
 
-## Run
+## Build the dataset
 
-Install [uv](https://docs.astral.sh/uv/) and run from this directory:
+Install [uv](https://docs.astral.sh/uv/) and run from the repository root:
 
 ```sh
-uv run python build_dataset.py \
+uv run python build_dataset/build_dataset.py \
   --seed 42 \
   --train-percentage 80 \
   --validation-percentage 10 \
@@ -34,26 +36,43 @@ uv run python build_dataset.py \
   --keep-filtered
 ```
 
+The same command can be run as a module with
+`uv run python -m build_dataset.build_dataset`.
+
 If exactly two split percentages are provided, the third is calculated as the
 difference from 100. For example, `--train-percentage 80 --test-percentage 20`
 sets validation to 0%. If all three are supplied, they must sum to 100.
 
-The defaults are a local `cvelistV5/` directory, `1003.csv`, and `output/`.
-Without `--cve-repo`, the command searches next to the script and in the current
-directory for a `cvelistV5/cves` directory (or a `cves` directory directly).
-If none is found, it asks whether to clone the official CVE List into
-`cvelistV5/` next to the script. Answering no stops the command. Use
-`--cve-repo`, `--cwe-csv`, or `--output-dir` to change the paths.
+The defaults are a local `cvelistV5/` directory, `1003.csv`, and `output/` at
+the repository root. Without `--cve-repo`, the command searches the repository
+root and current directory for a `cvelistV5/cves` directory (or a `cves`
+directory directly). If none is found, it asks whether to clone the official
+CVE List into `cvelistV5/` at the repository root. Answering no stops the
+command. Use `--cve-repo`, `--cwe-csv`, or `--output-dir` to change the paths.
 
-Pass `--update-cves` to check the source repository's configured Git upstream
-and run a fast-forward-only `git pull` when it is behind. This option requires
-a valid Git checkout with an upstream branch configured.
-
-The command always writes `train.csv`, `validation.csv`, and `test.csv` in the
-output directory. `--keep-filtered` also writes `filtered.csv` before splitting.
+The builder writes `train.csv`, `validation.csv`, and `test.csv` in the output
+directory. `--keep-filtered` also writes `filtered.csv` before splitting.
 
 `--enforce-balance` is optional. When supplied, it tries to distribute each CWE
 label according to the requested split percentages while keeping the overall
 split sizes fixed. It warns when a label has fewer CVEs than the number of
 non-empty splits, or when overlapping labels prevent meeting its target quota.
 Without this flag, the command uses the normal seeded random split.
+
+## Update CVE List V5
+
+Run the updater separately before building if you want to fetch the upstream:
+
+```sh
+uv run python build_dataset/update_cvelist.py
+```
+
+Pass `--cve-repo PATH` to use a particular checkout. The updater requires a Git
+checkout with an upstream branch configured and only performs a fast-forward
+update. The builder itself reads a local CVE directory and does not update it.
+
+## Run tests
+
+```sh
+uv run python -m unittest discover -s tests -v
+```

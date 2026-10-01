@@ -1,5 +1,11 @@
-cvelistV5
-.venv
+cvelistV5/
+cvelist*/
+.venv/
 output/
+synthetic/
+**/train.csv
+**/validation.csv
+**/test.csv
+**/filtered.csv
 __pycache__/
 *.py[cod]
