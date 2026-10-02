@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
+from tqdm import tqdm
 
 from build_dataset.common.config import OUTPUT_COLUMNS
 from build_dataset.common.errors import DatasetError
@@ -143,10 +144,23 @@ def generate_synthetic_frame(
         raise DatasetError("Example thresholds must be non-negative integers")
 
     supports = {cwe_id: 0 for cwe_id in definitions}
-    for labels in real_frame["cwe-ids-list"].tolist():
+    examples_by_cwe = {cwe_id: [] for cwe_id in definitions}
+    real_rows = real_frame[["cve-description", "cwe-ids-list"]].itertuples(
+        index=False, name=None
+    )
+    for description, labels in tqdm(
+        real_rows,
+        total=len(real_frame),
+        desc="Counting real CWE examples",
+        unit="CVE",
+        dynamic_ncols=True,
+    ):
+        description = str(description).strip()
         for cwe_id in labels:
             if cwe_id in supports:
                 supports[cwe_id] += 1
+                if description and len(examples_by_cwe[cwe_id]) < MAX_CONTEXT_EXAMPLES:
+                    examples_by_cwe[cwe_id].append(description)
 
     targets = sorted(
         (
@@ -157,33 +171,39 @@ def generate_synthetic_frame(
     )
     rows: list[dict[str, Any]] = []
     requests_made = 0
-    for cwe_id in targets:
-        definition = definitions[cwe_id]
-        if not definition.name or not definition.description:
-            raise DatasetError(f"CWE metadata is missing a name or description for {cwe_id}")
-        examples = [
-            str(row["cve-description"]).strip()
-            for _, row in real_frame.iterrows()
-            if cwe_id in row["cwe-ids-list"] and str(row["cve-description"]).strip()
-        ][:MAX_CONTEXT_EXAMPLES]
-        requested_count = target_examples - supports[cwe_id]
+    with tqdm(
+        total=len(targets),
+        desc="Generating synthetic data",
+        unit="CWE",
+        dynamic_ncols=True,
+    ) as progress:
+        for cwe_id in targets:
+            definition = definitions[cwe_id]
+            if not definition.name or not definition.description:
+                raise DatasetError(f"CWE metadata is missing a name or description for {cwe_id}")
+            examples = examples_by_cwe[cwe_id]
+            requested_count = target_examples - supports[cwe_id]
 
-        if requests_made:
-            sleep_fn(REQUEST_INTERVAL_SECONDS)
-        descriptions = _request_descriptions(
-            client,
-            model=model,
-            definition=definition,
-            examples=examples,
-            requested_count=requested_count,
-        )
-        requests_made += 1
-        for index, description in enumerate(descriptions, start=1):
-            rows.append({
-                "cve-id": f"SCWE-{int(cwe_id.split('-')[1])}-{index:06d}",
-                "cve-description": description,
-                "cwe-ids-list": [cwe_id],
-            })
+            if requests_made:
+                progress.set_postfix_str(f"{cwe_id}: waiting {REQUEST_INTERVAL_SECONDS}s")
+                sleep_fn(REQUEST_INTERVAL_SECONDS)
+            progress.set_postfix_str(f"{cwe_id}: requesting {requested_count}")
+            descriptions = _request_descriptions(
+                client,
+                model=model,
+                definition=definition,
+                examples=examples,
+                requested_count=requested_count,
+            )
+            requests_made += 1
+            for index, description in enumerate(descriptions, start=1):
+                rows.append({
+                    "cve-id": f"SCVE-{int(cwe_id.split('-')[1])}-{index:06d}",
+                    "cve-description": description,
+                    "cwe-ids-list": [cwe_id],
+                })
+            progress.set_postfix_str(f"{cwe_id}: generated {len(descriptions)}")
+            progress.update()
     return pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
 
 

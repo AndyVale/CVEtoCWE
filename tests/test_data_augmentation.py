@@ -150,7 +150,7 @@ class DataAugmentationTests(unittest.TestCase):
         self.assertEqual(
             list(frame.columns), ["cve-id", "cve-description", "cwe-ids-list"]
         )
-        self.assertEqual(frame.iloc[0]["cve-id"], "SCWE-20-000001")
+        self.assertEqual(frame.iloc[0]["cve-id"], "SCVE-20-000001")
         self.assertNotIn("unit-test-key", output_path.read_text(encoding="utf-8"))
 
         dataset_output = self.root / "dataset-output"
@@ -175,9 +175,9 @@ class DataAugmentationTests(unittest.TestCase):
         training = pd.read_csv(dataset_output / "train.csv", dtype=str)
         validation = pd.read_csv(dataset_output / "validation.csv", dtype=str)
         test = pd.read_csv(dataset_output / "test.csv", dtype=str)
-        self.assertEqual(training["cve-id"].str.startswith("SCWE-").sum(), 9)
-        self.assertFalse(validation["cve-id"].str.startswith("SCWE-").any())
-        self.assertFalse(test["cve-id"].str.startswith("SCWE-").any())
+        self.assertEqual(training["cve-id"].str.startswith("SCVE-").sum(), 9)
+        self.assertFalse(validation["cve-id"].str.startswith("SCVE-").any())
+        self.assertFalse(test["cve-id"].str.startswith("SCVE-").any())
 
     def test_threshold_is_strictly_less_than_and_existing_file_is_not_read(self) -> None:
         client = FakeOpenAICompatibleClient()

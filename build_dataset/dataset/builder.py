@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+from tqdm import tqdm
 
 from build_dataset.common.config import OUTPUT_COLUMNS, PROJECT_ROOT
 from build_dataset.common.errors import DatasetError
@@ -35,7 +36,13 @@ def load_filtered_cves(
         allowed_cwes = load_view_cwes(csv_path)
 
     rows: list[dict[str, object]] = []
-    for path in sorted(cves_dir.rglob("CVE-*.json")):
+    paths = sorted(cves_dir.rglob("CVE-*.json"))
+    for path in tqdm(
+        paths,
+        desc="Reading CVE records",
+        unit="CVE",
+        dynamic_ncols=True,
+    ):
         record = read_cve(path)
         cwe_ids = sorted(
             record_cwes(record) & allowed_cwes,
@@ -118,15 +125,29 @@ def main(argv: list[str] | None = None) -> int:
             test_frame = shuffled.iloc[validation_end:]
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        if args.keep_filtered:
-            write_csv(output_dir / "filtered.csv", frame)
-
         if synthetic_frame is not None:
             train_frame = pd.concat([train_frame, synthetic_frame], ignore_index=True)
 
-        write_csv(output_dir / "train.csv", train_frame)
-        write_csv(output_dir / "validation.csv", validation_frame)
-        write_csv(output_dir / "test.csv", test_frame)
+        output_count = 3 + int(args.keep_filtered)
+        with tqdm(
+            total=output_count,
+            desc="Writing dataset files",
+            unit="file",
+            dynamic_ncols=True,
+        ) as progress:
+            if args.keep_filtered:
+                progress.set_postfix_str("filtered.csv")
+                write_csv(output_dir / "filtered.csv", frame)
+                progress.update()
+
+            for filename, output_frame in (
+                ("train.csv", train_frame),
+                ("validation.csv", validation_frame),
+                ("test.csv", test_frame),
+            ):
+                progress.set_postfix_str(filename)
+                write_csv(output_dir / filename, output_frame)
+                progress.update()
 
         print(f"Matched CVEs: {len(frame)}")
         if synthetic_frame is None:

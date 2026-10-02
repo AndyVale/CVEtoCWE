@@ -3,6 +3,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from tqdm import tqdm
+
 from build_dataset.common.config import OFFICIAL_CVE_REPO_URL, PROJECT_ROOT
 from build_dataset.common.errors import DatasetError
 
@@ -21,51 +23,72 @@ def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedP
 
 def ensure_repository_is_current(repo: Path) -> None:
     """Fetch the configured upstream and fast-forward the CVE repository."""
-    if not repo.is_dir():
-        raise DatasetError(f"CVE repository directory does not exist: {repo}")
+    with tqdm(
+        total=5,
+        desc="Updating CVE list",
+        unit="step",
+        dynamic_ncols=True,
+    ) as progress:
+        progress.set_postfix_str("validating checkout")
+        if not repo.is_dir():
+            raise DatasetError(f"CVE repository directory does not exist: {repo}")
 
-    valid_repo = run_git(repo, "rev-parse", "--is-inside-work-tree", check=False)
-    if valid_repo.returncode or valid_repo.stdout.strip() != "true":
-        raise DatasetError(
-            f"{repo} is not a working Git checkout. Point --cve-repo to a cloned "
-            "cvelistV5 repository with an upstream remote."
+        valid_repo = run_git(repo, "rev-parse", "--is-inside-work-tree", check=False)
+        if valid_repo.returncode or valid_repo.stdout.strip() != "true":
+            raise DatasetError(
+                f"{repo} is not a working Git checkout. Point --cve-repo to a cloned "
+                "cvelistV5 repository with an upstream remote."
+            )
+        progress.update()
+
+        progress.set_postfix_str("checking upstream")
+        upstream_result = run_git(
+            repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False
         )
+        if upstream_result.returncode:
+            raise DatasetError(
+                f"The current branch in {repo} has no upstream branch configured; "
+                "configure one before building the dataset."
+            )
+        progress.update()
 
-    upstream_result = run_git(
-        repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False
-    )
-    if upstream_result.returncode:
-        raise DatasetError(
-            f"The current branch in {repo} has no upstream branch configured; "
-            "configure one before building the dataset."
+        progress.set_postfix_str("fetching remote changes")
+        run_git(repo, "fetch", "--quiet")
+        progress.update()
+
+        progress.set_postfix_str("comparing revisions")
+        local = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        upstream = run_git(repo, "rev-parse", "@{u}").stdout.strip()
+        progress.update()
+        if local == upstream:
+            progress.set_postfix_str("already up to date")
+            progress.update()
+            print(f"CVE repository is up to date: {repo}")
+            return
+
+        local_is_ancestor = run_git(
+            repo, "merge-base", "--is-ancestor", "HEAD", "@{u}", check=False
         )
+        if local_is_ancestor.returncode == 0:
+            progress.set_postfix_str("fast-forwarding checkout")
+            run_git(repo, "pull", "--ff-only")
+            progress.update()
+            print(f"Updated CVE repository: {repo}")
+            return
 
-    run_git(repo, "fetch", "--quiet")
-    local = run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    upstream = run_git(repo, "rev-parse", "@{u}").stdout.strip()
-    if local == upstream:
-        print(f"CVE repository is up to date: {repo}")
-        return
+        upstream_is_ancestor = run_git(
+            repo, "merge-base", "--is-ancestor", "@{u}", "HEAD", check=False
+        )
+        if upstream_is_ancestor.returncode == 0:
+            progress.set_postfix_str("local checkout is ahead")
+            progress.update()
+            print(f"CVE repository already contains the latest upstream commit: {repo}")
+            return
 
-    local_is_ancestor = run_git(
-        repo, "merge-base", "--is-ancestor", "HEAD", "@{u}", check=False
-    )
-    if local_is_ancestor.returncode == 0:
-        print(f"Updating CVE repository: {repo}")
-        run_git(repo, "pull", "--ff-only")
-        return
-
-    upstream_is_ancestor = run_git(
-        repo, "merge-base", "--is-ancestor", "@{u}", "HEAD", check=False
-    )
-    if upstream_is_ancestor.returncode == 0:
-        print(f"CVE repository already contains the latest upstream commit: {repo}")
-        return
-
-    raise DatasetError(
-        f"The local branch in {repo} has diverged from its upstream. "
-        "Resolve the checkout before building the dataset."
-    )
+        raise DatasetError(
+            f"The local branch in {repo} has diverged from its upstream. "
+            "Resolve the checkout before building the dataset."
+        )
 
 def clone_official_cve_repo(target: Path) -> Path:
     """Ask before cloning the official CVE List into the requested location."""

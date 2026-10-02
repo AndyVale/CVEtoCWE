@@ -71,6 +71,11 @@ Pass `--cve-repo PATH` to use a particular checkout. The updater requires a Git
 checkout with an upstream branch configured and only performs a fast-forward
 update. The builder itself reads a local CVE directory and does not update it.
 
+The commands show `tqdm` progress bars while checking repository update phases,
+reading CVE records, balancing split assignments, counting CWE support, and
+writing dataset files, and generating synthetic examples one CWE at a time.
+Progress bars are displayed in interactive terminals.
+
 ## Generate synthetic examples
 
 The standalone augmentation command makes one isolated Chat Completions request
@@ -101,7 +106,7 @@ output filename. The OpenAI SDK uses Gemini's documented Chat Completions
 compatibility endpoint ([Google documentation](https://ai.google.dev/gemini-api/docs/openai)).
 
 Generated rows use the existing three-column CSV schema and IDs such as
-`SCWE-79-000001`. To add one generated file to training only:
+`SCVE-79-000001`. To add one generated file to training only:
 
 ```sh
 uv run python build_dataset/build_dataset.py \

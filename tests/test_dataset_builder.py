@@ -137,7 +137,7 @@ class DatasetBuilderCliTests(unittest.TestCase):
         with synthetic_path.open("w", encoding="utf-8", newline="") as output_file:
             writer = csv.writer(output_file, lineterminator="\n")
             writer.writerow(["cve-id", "cve-description", "cwe-ids-list"])
-            writer.writerow(["SCWE-20-000001", "Synthetic input validation flaw.", '["CWE-20"]'])
+            writer.writerow(["SCVE-20-000001", "Synthetic input validation flaw.", '["CWE-20"]'])
 
         result = self.run_builder(self.output, synthetic="chosen.csv")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -145,10 +145,10 @@ class DatasetBuilderCliTests(unittest.TestCase):
         validation = pd.read_csv(self.output / "validation.csv")
         test = pd.read_csv(self.output / "test.csv")
         filtered = pd.read_csv(self.output / "filtered.csv")
-        self.assertIn("SCWE-20-000001", set(train["cve-id"]))
-        self.assertFalse(validation["cve-id"].str.startswith("SCWE-").any())
-        self.assertFalse(test["cve-id"].str.startswith("SCWE-").any())
-        self.assertFalse(filtered["cve-id"].str.startswith("SCWE-").any())
+        self.assertIn("SCVE-20-000001", set(train["cve-id"]))
+        self.assertFalse(validation["cve-id"].str.startswith("SCVE-").any())
+        self.assertFalse(test["cve-id"].str.startswith("SCVE-").any())
+        self.assertFalse(filtered["cve-id"].str.startswith("SCVE-").any())
 
     def test_builder_rejects_synthetic_paths_outside_adjacent_folder(self) -> None:
         result = self.run_builder(self.output, synthetic="../1003.csv")

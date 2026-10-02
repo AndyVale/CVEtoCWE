@@ -10,7 +10,7 @@ from build_dataset.common.config import OUTPUT_COLUMNS
 from build_dataset.common.errors import DatasetError
 from build_dataset.dataset.cwe import canonical_cwe_ids
 
-SYNTHETIC_ID_RE = re.compile(r"SCWE-(\d+)-(\d{6,})\Z")
+SYNTHETIC_ID_RE = re.compile(r"SCVE-(\d+)-(\d{6,})\Z")
 
 
 def resolve_synthetic_path(repo: Path, filename: str) -> Path:
@@ -45,7 +45,7 @@ def load_synthetic_csv(path: Path, allowed_cwes: set[str]) -> pd.DataFrame:
         id_match = SYNTHETIC_ID_RE.fullmatch(str(synthetic_id))
         if not id_match:
             raise DatasetError(
-                f"Synthetic dataset {path} has an invalid SCWE ID on row {row_number}"
+                f"Synthetic dataset {path} has an invalid SCVE ID on row {row_number}"
             )
         if synthetic_id in seen_ids:
             raise DatasetError(f"Synthetic dataset {path} repeats ID {synthetic_id}")

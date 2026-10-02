@@ -6,6 +6,7 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
 import pandas as pd
+from tqdm import tqdm
 
 from build_dataset.common.errors import DatasetError
 
@@ -118,6 +119,12 @@ def balanced_partition_indices(
     remaining_capacity = list(split_sizes)
     assignments = [-1] * total
 
+    progress = tqdm(
+        total=total,
+        desc="Balancing dataset",
+        unit="CVE",
+        dynamic_ncols=True,
+    )
     while remaining:
         available_labels = [
             label for label, count in remaining_label_counts.items() if count > 0
@@ -194,6 +201,8 @@ def balanced_partition_indices(
             for label in row_labels[row_index]:
                 remaining_label_counts[label] -= 1
                 assigned_by_label[label][selected_split] += 1
+            progress.update()
+    progress.close()
 
     partitions = [[], [], []]
     for row_index, split_index in enumerate(assignments):
