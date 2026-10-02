@@ -114,7 +114,7 @@ class DatasetBuilderCliTests(unittest.TestCase):
         self.assertEqual(normalized, "Improper input validation.\n\nMore detail.")
 
         split_ids: list[str] = []
-        for name in ("train.csv", "validation.csv", "test.csv"):
+        for name in ("train_dataset.csv", "val_dataset.csv", "test_dataset.csv"):
             frame = pd.read_csv(self.output / name)
             self.assertEqual(
                 list(frame.columns), ["cve-id", "cve-description", "cwe-ids-list"]
@@ -126,8 +126,8 @@ class DatasetBuilderCliTests(unittest.TestCase):
         repeated = self.run_builder(second_output)
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertEqual(
-            (self.output / "train.csv").read_bytes(),
-            (second_output / "train.csv").read_bytes(),
+            (self.output / "train_dataset.csv").read_bytes(),
+            (second_output / "train_dataset.csv").read_bytes(),
         )
 
     def test_builder_appends_synthetic_rows_to_training_only(self) -> None:
@@ -141,9 +141,9 @@ class DatasetBuilderCliTests(unittest.TestCase):
 
         result = self.run_builder(self.output, synthetic="chosen.csv")
         self.assertEqual(result.returncode, 0, result.stderr)
-        train = pd.read_csv(self.output / "train.csv")
-        validation = pd.read_csv(self.output / "validation.csv")
-        test = pd.read_csv(self.output / "test.csv")
+        train = pd.read_csv(self.output / "train_dataset.csv")
+        validation = pd.read_csv(self.output / "val_dataset.csv")
+        test = pd.read_csv(self.output / "test_dataset.csv")
         filtered = pd.read_csv(self.output / "filtered.csv")
         self.assertIn("SCVE-20-000001", set(train["cve-id"]))
         self.assertFalse(validation["cve-id"].str.startswith("SCVE-").any())

@@ -43,15 +43,17 @@ If exactly two split percentages are provided, the third is calculated as the
 difference from 100. For example, `--train-percentage 80 --test-percentage 20`
 sets validation to 0%. If all three are supplied, they must sum to 100.
 
-The defaults are a local `cvelistV5/` directory, `1003.csv`, and `output/` at
+The defaults are a local `cvelistV5/` directory, `1003.csv`, and `data/` at
 the repository root. Without `--cve-repo`, the command searches the repository
 root and current directory for a `cvelistV5/cves` directory (or a `cves`
 directory directly). If none is found, it asks whether to clone the official
 CVE List into `cvelistV5/` at the repository root. Answering no stops the
 command. Use `--cve-repo`, `--cwe-csv`, or `--output-dir` to change the paths.
 
-The builder writes `train.csv`, `validation.csv`, and `test.csv` in the output
-directory. `--keep-filtered` also writes `filtered.csv` before splitting.
+The builder writes `train_dataset.csv`, `val_dataset.csv`, and
+`test_dataset.csv` in `data/`, matching the filenames loaded by
+`LoRA_CWE1003.ipynb`. Use `--output-dir` to select a different directory.
+`--keep-filtered` also writes `filtered.csv` before splitting.
 
 `--enforce-balance` is optional. When supplied, it tries to distribute each CWE
 label according to the requested split percentages while keeping the overall
@@ -119,8 +121,8 @@ uv run python build_dataset/build_dataset.py \
 
 The builder resolves the name only within the adjacent `synthetic/` folder,
 validates the synthetic IDs and in-view CWE labels, and appends those rows to
-`train.csv` after splitting real CVEs. `validation.csv`, `test.csv`, and the
-optional `filtered.csv` contain real CVEs only.
+`train_dataset.csv` after splitting real CVEs. `val_dataset.csv`,
+`test_dataset.csv`, and the optional `filtered.csv` contain real CVEs only.
 
 ## Run tests
 

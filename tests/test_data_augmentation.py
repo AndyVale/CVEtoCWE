@@ -172,9 +172,9 @@ class DataAugmentationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(build_result.returncode, 0, build_result.stderr)
-        training = pd.read_csv(dataset_output / "train.csv", dtype=str)
-        validation = pd.read_csv(dataset_output / "validation.csv", dtype=str)
-        test = pd.read_csv(dataset_output / "test.csv", dtype=str)
+        training = pd.read_csv(dataset_output / "train_dataset.csv", dtype=str)
+        validation = pd.read_csv(dataset_output / "val_dataset.csv", dtype=str)
+        test = pd.read_csv(dataset_output / "test_dataset.csv", dtype=str)
         self.assertEqual(training["cve-id"].str.startswith("SCVE-").sum(), 9)
         self.assertFalse(validation["cve-id"].str.startswith("SCVE-").any())
         self.assertFalse(test["cve-id"].str.startswith("SCVE-").any())

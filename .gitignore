@@ -2,10 +2,14 @@ cvelistV5/
 cvelist*/
 .venv/
 output/
+data/
 synthetic/
 **/train.csv
 **/validation.csv
 **/test.csv
+**/train_dataset.csv
+**/val_dataset.csv
+**/test_dataset.csv
 **/filtered.csv
 __pycache__/
 *.py[cod]

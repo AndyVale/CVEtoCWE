@@ -70,8 +70,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="synthetic CSV filename from the adjacent synthetic/ directory")
     parser.add_argument("--cwe-csv", type=Path, default=PROJECT_ROOT / "1003.csv",
                         help="fixed CWE-1003 CSV file (default: ./1003.csv)")
-    parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "output",
-                        help="directory for output CSV files (default: ./output)")
+    parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "data",
+                        help="directory for dataset CSV files (default: ./data)")
     parser.add_argument("--seed", type=int, required=True, help="integer random seed for the split")
     parser.add_argument("--train-percentage", "--train-pct", dest="train_percentage",
                         type=percentage_arg, help="percentage assigned to train")
@@ -83,7 +83,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--enforce-balance", action="store_true",
                         help="balance each CWE label across the non-empty splits")
     parser.add_argument("--keep-filtered", action="store_true",
-                        help="also write output/filtered.csv before the split")
+                        help="also write data/filtered.csv before the split")
     return parser.parse_args(argv)
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,9 +141,9 @@ def main(argv: list[str] | None = None) -> int:
                 progress.update()
 
             for filename, output_frame in (
-                ("train.csv", train_frame),
-                ("validation.csv", validation_frame),
-                ("test.csv", test_frame),
+                ("train_dataset.csv", train_frame),
+                ("val_dataset.csv", validation_frame),
+                ("test_dataset.csv", test_frame),
             ):
                 progress.set_postfix_str(filename)
                 write_csv(output_dir / filename, output_frame)
