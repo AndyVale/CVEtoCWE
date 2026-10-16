@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
+import io
+import json
 import random
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 if HAS_TORCH:
     import torch
     from torch.utils.data import DataLoader
 
-    from training_utils import CVECollator, LengthBucketBatchSampler, TokenizedCVEDataset
+    from training_utils import (
+        CVECollator, LengthBucketBatchSampler, MultilabelMetrics,
+        TokenizedCVEDataset, select_amp_dtype,
+    )
 
 
 class FakeTokenizer:
@@ -79,6 +89,129 @@ class CachedBatchingTests(unittest.TestCase):
         self.assertEqual(len(sampler), 0)
         self.assertEqual(list(sampler), [])
         self.assertEqual(tokenizer.calls, 0)
+
+
+@unittest.skipUnless(HAS_TORCH, "Training checks require PyTorch")
+class TrainingMetricsTests(unittest.TestCase):
+    def test_streaming_metrics_match_independent_reference_with_unequal_batches(self):
+        truth = torch.tensor([[1, 0, 0, 0], [1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0], [1, 0, 0, 0]])
+        pred = torch.tensor([[1, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 1, 0, 0]])
+        logits = pred.float() * 4 - 2
+        metrics = MultilabelMetrics(4, "cpu")
+        for start, end in ((0, 2), (2, 5)):
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(logits[start:end], truth[start:end].float())
+            metrics.update(logits[start:end], truth[start:end], loss)
+        result = metrics.compute()
+        def f1(a, b):
+            tp = sum(x and y for x, y in zip(a, b))
+            denominator = sum(a) + sum(b)
+            return 2 * tp / denominator if denominator else 0.0
+        columns = list(zip(*truth.tolist())), list(zip(*pred.tolist()))
+        per_label = [f1(a, b) for a, b in zip(*columns)]
+        support = [sum(a) for a in columns[0]]
+        self.assertAlmostEqual(result["micro"], f1(truth.flatten().tolist(), pred.flatten().tolist()))
+        self.assertAlmostEqual(result["macro"], sum(per_label) / 4)
+        self.assertAlmostEqual(result["weighted"], sum(f * n for f, n in zip(per_label, support)) / sum(support))
+        self.assertAlmostEqual(result["samples"], sum(f1(a, b) for a, b in zip(truth.tolist(), pred.tolist())) / 5)
+        self.assertAlmostEqual(result["loss"], torch.nn.functional.binary_cross_entropy_with_logits(logits, truth.float()).item(), places=6)
+        self.assertEqual(result["examples"], 5)
+        self.assertFalse(metrics.loss_sum.requires_grad)
+        self.assertIsNone(MultilabelMetrics(4, "cpu").compute()["loss"])
+
+    def test_precision_selection_handles_cpu_cuda_and_mps(self):
+        self.assertIsNone(select_amp_dtype("cpu"))
+        self.assertIsNone(select_amp_dtype("cpu", "float32"))
+        self.assertEqual(select_amp_dtype("cpu", "bfloat16"), torch.bfloat16)
+        with patch.object(torch.cuda, "is_bf16_supported", return_value=True):
+            self.assertEqual(select_amp_dtype("cuda"), torch.bfloat16)
+        with patch.object(torch.cuda, "is_bf16_supported", return_value=False):
+            self.assertEqual(select_amp_dtype("cuda"), torch.float16)
+            with self.assertRaises(ValueError):
+                select_amp_dtype("cuda", "bfloat16")
+        with patch.object(torch.backends.mps, "is_macos_or_newer", return_value=True):
+            self.assertEqual(select_amp_dtype("mps"), torch.bfloat16)
+        with patch.object(torch.backends.mps, "is_macos_or_newer", return_value=False):
+            self.assertEqual(select_amp_dtype("mps"), torch.float16)
+        with patch("torch.amp.autocast_mode.is_autocast_available", return_value=False):
+            self.assertIsNone(select_amp_dtype("mps"))
+        with self.assertRaises(ValueError):
+            select_amp_dtype("cpu", "invalid")
+
+    def test_autocast_training_and_scheduler_skip_overflowed_updates(self):
+        torch.manual_seed(3)
+        model = torch.nn.Linear(4, 3)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
+        handle = optimizer.register_step_post_hook(lambda *_: scheduler.step())
+        scaler = torch.amp.GradScaler("cpu", init_scale=32)
+        x, y = torch.randn(2, 4), torch.ones(2, 3)
+        before = model.weight.detach().clone()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(model(x), y)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+        self.assertFalse(torch.equal(before, model.weight))
+        self.assertEqual(scheduler.last_epoch, 1)
+        optimizer.zero_grad()
+        scaler.scale(model(x).sum() * float("inf")).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        self.assertEqual(scheduler.last_epoch, 1)
+        handle.remove()
+
+
+@unittest.skipUnless(HAS_TORCH and importlib.util.find_spec("transformers"), "Notebook checks require the training stack")
+class NotebookTrainingTests(unittest.TestCase):
+    def test_small_training_run_writes_metrics_and_updates_only_trainable_weights(self):
+        import numpy as np
+        from transformers import AutoModel
+
+        class TinyEncoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embeddings = torch.nn.Embedding(32, 8)
+                self.block = torch.nn.ModuleDict({"Wqkv": torch.nn.Linear(8, 8)})
+                self.config = SimpleNamespace(hidden_size=8, _commit_hash="fixture-revision")
+
+            def forward(self, input_ids, attention_mask):
+                hidden = self.block["Wqkv"](self.embeddings(input_ids))
+                return SimpleNamespace(last_hidden_state=hidden)
+
+        notebook = json.loads((Path(__file__).resolve().parents[1] / "LoRA_CWE1003.ipynb").read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            targets = np.zeros((5, 130), dtype=np.float32)
+            targets[:, 0] = 1
+            namespace = {
+                "torch": torch, "np": np, "json": json, "Path": Path,
+                "MODEL_NAME": "test-encoder", "MAX_LENGTH": 8, "N": 130,
+                "SEED": 42, "CWE_LABELS": [f"CWE-{i}" for i in range(130)],
+                "PROJECT_DIR": Path(temporary), "device": torch.device("cpu"),
+                "xtr": ["1", "2", "3", "4", "5"], "ytr": targets,
+                "xval": ["6", "7"], "yval": targets[:2],
+                "xts": ["8", "9"], "yts": targets[:2],
+                "rank": 8, "alpha": 16, "tokenizer": FakeTokenizer(),
+            }
+            def execute(index):
+                exec(compile("".join(notebook["cells"][index]["source"]), f"cell_{index}", "exec"), namespace)
+            with patch.object(AutoModel, "from_pretrained", return_value=TinyEncoder()):
+                execute(8)
+                model = namespace["CVEtoCWE_LoRa"]()
+            namespace["model"] = model
+            frozen = {n: p.detach().clone() for n, p in model.named_parameters() if not p.requires_grad}
+            trainable = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for index in (12, 14, 15, 16):
+                    execute(index)
+            records = [json.loads(line) for line in namespace["metrics_path"].read_text().splitlines()]
+            self.assertEqual(len(records), 3)
+            self.assertEqual(records[-1]["train"]["examples"], 5)
+            self.assertTrue(namespace["best_checkpoint_path"].is_file())
+            for name, weight in frozen.items():
+                self.assertTrue(torch.equal(weight, model.get_parameter(name)))
+            self.assertTrue(any(not torch.equal(weight, model.get_parameter(name)) for name, weight in trainable.items()))
 
 
 if __name__ == "__main__":

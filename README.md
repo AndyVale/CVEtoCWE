@@ -139,4 +139,18 @@ Training batches group similar sequence lengths and shuffle between epochs
 using the configured seed. Validation and test batches use a deterministic
 length order; each description stays paired with its original labels.
 
+The training loop accumulates loss and F1 statistics on the selected device,
+then transfers summaries at epoch boundaries. `PRECISION = "auto"` selects
+mixed precision on supported CUDA/MPS devices and keeps CPU training in
+float32. A batch smoke check falls back to float32 if automatic mixed precision
+is unsupported for the model. Set `PRECISION = "float32"` to disable it, or
+explicitly choose `"float16"` or `"bfloat16"`. FP16 gradients are scaled and
+unscaled before clipping; skipped optimizer updates do not advance the scheduler.
+CUDA/MPS precision selection has CPU-based regression coverage, but accelerator
+performance must be measured on the training machine.
+
+Progress updates are limited to once every two seconds. Each epoch also writes
+loss, F1, sample counts, and precision to a `.metrics.jsonl` file alongside its
+checkpoint in `saved_models/`.
+
 The training-helper tests require PyTorch and are skipped when it is absent.

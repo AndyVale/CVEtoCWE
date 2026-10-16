@@ -91,3 +91,74 @@ class CVECollator:
             return_tensors="pt",
         )
         return encoded["input_ids"], encoded["attention_mask"], torch.stack(targets)
+
+
+class MultilabelMetrics:
+    """Accumulate loss/F1 sufficient statistics without per-batch CPU copies."""
+
+    def __init__(self, num_labels, device):
+        self.counts = torch.zeros(3, num_labels, dtype=torch.int64, device=device)
+        self.loss_sum = torch.zeros((), device=device)
+        self.sample_f1_sum = torch.zeros((), device=device)
+        self.examples = 0
+
+    @torch.no_grad()
+    def update(self, logits, labels, loss):
+        truth = labels > 0.5
+        predictions = torch.sigmoid(logits) >= 0.5
+        tp = predictions & truth
+        fp = predictions & ~truth
+        fn = ~predictions & truth
+        self.counts += torch.stack([x.sum(dim=0) for x in (tp, fp, fn)])
+        self.loss_sum += loss.detach().float() * labels.shape[0]
+        sample_tp = tp.sum(dim=1)
+        sample_denominator = 2 * sample_tp + fp.sum(dim=1) + fn.sum(dim=1)
+        self.sample_f1_sum += (2 * sample_tp / sample_denominator.clamp_min(1)).sum()
+        self.examples += labels.shape[0]
+
+    def compute(self):
+        # Transfers happen once at epoch end. CPU float64 keeps summary arithmetic precise.
+        tp, fp, fn = self.counts.detach().cpu().double()
+        loss_sum, sample_f1_sum = torch.stack([self.loss_sum, self.sample_f1_sum]).cpu().tolist()
+        per_label = 2 * tp / (2 * tp + fp + fn).clamp_min(1)
+        support = tp + fn
+        return {
+            "examples": self.examples,
+            "loss": loss_sum / self.examples if self.examples else None,
+            "micro": (2 * tp.sum() / (2 * tp + fp + fn).sum().clamp_min(1)).item(),
+            "macro": per_label.mean().item(),
+            "weighted": ((per_label * support).sum() / support.sum().clamp_min(1)).item(),
+            "samples": sample_f1_sum / self.examples if self.examples else 0.0,
+            "predicted_labels_per_example": (
+                (tp + fp).sum().item() / self.examples if self.examples else 0.0
+            ),
+        }
+
+
+def select_amp_dtype(device, precision="auto"):
+    """Choose supported autocasting; CPU auto stays in float32."""
+    device = torch.device(device)
+    if precision not in {"auto", "float32", "float16", "bfloat16"}:
+        raise ValueError("Precision must be auto, float32, float16, or bfloat16")
+    if precision == "float32" or (precision == "auto" and device.type == "cpu"):
+        return None
+    if not torch.amp.autocast_mode.is_autocast_available(device.type):
+        if precision == "auto":
+            return None
+        raise ValueError(f"Autocasting is unavailable on {device.type}")
+    if precision == "auto":
+        if device.type == "cuda":
+            return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        if device.type == "mps":
+            return (
+                torch.bfloat16 if torch.backends.mps.is_macos_or_newer(14, 0)
+                else torch.float16
+            )
+        return None
+    dtype = getattr(torch, precision)
+    if dtype == torch.bfloat16:
+        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            raise ValueError("This CUDA device does not support bfloat16")
+        if device.type == "mps" and not torch.backends.mps.is_macos_or_newer(14, 0):
+            raise ValueError("MPS bfloat16 requires macOS 14 or later")
+    return dtype

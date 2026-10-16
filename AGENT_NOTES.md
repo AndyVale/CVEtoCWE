@@ -23,11 +23,11 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 4. **Data preparation performance** — tokenize once without padding; use deterministic length-aware batches with shuffled training batches; retain correct sample/target correspondence during evaluation. Measure padding and test complete coverage, reproducibility, and empty splits.
 5. **Training-loop performance** — accumulate loss and F1 sufficient statistics on the device; add hardware-appropriate mixed precision and gradient scaling; throttle notebook progress; persist epoch metrics. Verify numerical agreement, gradient updates, and precision fallbacks with a small local model.
 
-## Questions to settle before dependent changes
+## Confirmed behavior
 
-- Exact-description groups can make exact row-count targets impossible: confirm whether to preserve all rows together and allow approximate split sizes.
-- Confirm whether approximate multi-label balancing should apply to every build or only with `--enforce-balance`.
-- Confirm expected training/checkpoint behavior when validation is empty (final-epoch checkpoint versus a clear requirement for nonempty validation). Empty test evaluation can be skipped.
+- Preserve every CVE row, keep each identical-description group wholly within one split, and allow approximate split sizes.
+- Approximately balance multi-label CVEs on every build; prioritize this over optional per-CWE balancing.
+- Require nonempty training and validation splits with a clear early error. Skip evaluation when test is empty.
 
 ## Validation plan
 
@@ -46,3 +46,7 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 - Baseline: 8 of 9 existing tests pass. The pre-existing updater test expects `Updating CVE repository`, while the command reports `Updated CVE repository`; preserve this unrelated failure rather than changing updater behavior here.
 - Started the independent data-preparation group before the behavior-dependent splitting/correctness groups while awaiting the user's answers. Added unpadded token caching, seeded length buckets, and a padding-only collator; notebook training now sets the sampler epoch explicitly. Four focused tests pass (cache reuse, target alignment, coverage/seed behavior, padding reduction, and empty inputs).
 - Offline check with the cached SecureBERT tokenizer: padded IDs/masks match the original tokenizer on a real batch. For 2,000 seeded training descriptions, padding decreased from 69.47% to 7.75% of positions (548,352 to 181,456 padded positions); this measures input reduction, not wall-clock speedup. All notebook code cells compile.
+- Data preparation committed as `38d0ff3` (`update: cache tokenized CVEs and batch by sequence length`).
+- User confirmed the behavior above. Synthetic flow/CLI redesign remains deferred.
+- Training-loop performance implemented: device-side sufficient statistics; CUDA/MPS autocast selection with explicit overrides and an automatic float32 smoke fallback; FP16 gradient scaling with unscale-before-clipping; scheduler advances only after a real optimizer step. Progress is throttled and epoch summaries are saved as JSONL. Test probability tensors stay on the device until one final transfer.
+- Eight training-helper/notebook checks pass, including independent metric arithmetic with uneven batches and absent classes, CPU BF16 backpropagation, overflow/scheduler behavior, mocked accelerator precision selection, and a three-epoch tiny-encoder run that writes checkpoints/metrics while preserving frozen weights. CUDA and MPS execution/performance cannot be tested in this tool environment (both accelerators are unavailable).
