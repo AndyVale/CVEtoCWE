@@ -42,3 +42,7 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 
 - Initial inspection: commit subjects use `add:` and `update:` prefixes. No applicable `AGENTS.md` was found. Untracked `.DS_Store` and `notes.md` are unrelated and must not be committed.
 - Planning file created before implementation. Synthetic redesign remains deferred; behavior questions above are pending.
+- Planning committed as `833aeb8` (`add: plan dataset and fine-tuning fixes`).
+- Baseline: 8 of 9 existing tests pass. The pre-existing updater test expects `Updating CVE repository`, while the command reports `Updated CVE repository`; preserve this unrelated failure rather than changing updater behavior here.
+- Started the independent data-preparation group before the behavior-dependent splitting/correctness groups while awaiting the user's answers. Added unpadded token caching, seeded length buckets, and a padding-only collator; notebook training now sets the sampler epoch explicitly. Four focused tests pass (cache reuse, target alignment, coverage/seed behavior, padding reduction, and empty inputs).
+- Offline check with the cached SecureBERT tokenizer: padded IDs/masks match the original tokenizer on a real batch. For 2,000 seeded training descriptions, padding decreased from 69.47% to 7.75% of positions (548,352 to 181,456 padded positions); this measures input reduction, not wall-clock speedup. All notebook code cells compile.

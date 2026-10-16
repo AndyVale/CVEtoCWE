@@ -129,3 +129,14 @@ validates the synthetic IDs and in-view CWE labels, and appends those rows to
 ```sh
 uv run python -m unittest discover -s tests -v
 ```
+
+## Fine-tuning
+
+Run `LoRA_CWE1003.ipynb` from the repository root with the prepared files in
+`data/`. Its data helpers in `training_utils.py` tokenize each split once,
+cache unpadded token IDs in memory, and pad only when constructing a batch.
+Training batches group similar sequence lengths and shuffle between epochs
+using the configured seed. Validation and test batches use a deterministic
+length order; each description stays paired with its original labels.
+
+The training-helper tests require PyTorch and are skipped when it is absent.
