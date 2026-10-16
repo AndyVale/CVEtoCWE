@@ -55,11 +55,20 @@ The builder writes `train_dataset.csv`, `val_dataset.csv`, and
 `LoRA_CWE1003.ipynb`. Use `--output-dir` to select a different directory.
 `--keep-filtered` also writes `filtered.csv` before splitting.
 
-`--enforce-balance` is optional. When supplied, it tries to distribute each CWE
-label according to the requested split percentages while keeping the overall
-split sizes fixed. It warns when a label has fewer CVEs than the number of
-non-empty splits, or when overlapping labels prevent meeting its target quota.
-Without this flag, the command uses the normal seeded random split.
+Every build keeps rows with identical cleaned descriptions together in one
+split. All CVE rows and their individual labels are preserved. Different
+descriptions, including near-duplicates belonging to different CVEs, are
+independent; no fuzzy matching or label merging is performed. Seeded assignment
+approximately distributes single-label and multi-label CVEs according to the
+requested percentages. Identical-description groups can prevent exact split
+sizes or quotas, in which case the builder reports the targets and actual counts.
+Splits with a target size of zero stay empty.
+
+`--enforce-balance` is optional. It additionally tries to distribute each CWE
+label according to the requested percentages, after prioritizing intact
+description groups and single-label/multi-label quotas. It warns when a label
+has fewer CVEs than the number of non-empty splits or when these constraints
+prevent meeting its quota. Rebuild old CSVs to apply the new splitting behavior.
 
 ## Update CVE List V5
 

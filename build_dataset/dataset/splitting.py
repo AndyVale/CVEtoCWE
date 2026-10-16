@@ -65,174 +65,160 @@ def proportional_counts(total: int, weights: list[Decimal]) -> list[int]:
         counts[index] += 1
     return counts
 
+def partition_indices(
+    frame: pd.DataFrame,
+    percentages: tuple[Decimal, Decimal, Decimal],
+    split_sizes: tuple[int, int, int],
+    seed: int,
+    *,
+    balance_labels: bool = False,
+) -> tuple[list[list[int]], list[str]]:
+    """Keep identical texts together, prioritizing single/multi-label quotas.
+
+    Rows and their labels are never merged. Only exact equality of the already
+    cleaned description is used; near-duplicates are independent groups.
+    Per-CWE balancing is a secondary objective when explicitly requested.
+    """
+    total = len(frame)
+    if sum(split_sizes) != total or any(size < 0 for size in split_sizes):
+        raise DatasetError("Split sizes must be non-negative and sum to the number of CVEs.")
+    if not total:
+        return [[], [], []], []
+    active_splits = [i for i, size in enumerate(split_sizes) if size]
+    weights = [percentages[i] if i in active_splits else Decimal(0) for i in range(3)]
+    row_labels = [set(labels) for labels in frame["cwe-ids-list"].tolist()]
+    numeric_order = lambda label: int(label.split("-")[1])
+    supports = Counter(label for labels in row_labels for label in sorted(labels, key=numeric_order))
+
+    total_multi = sum(len(labels) > 1 for labels in row_labels)
+    multi_targets = proportional_counts(total_multi, weights)
+    # Largest-remainder rounding can occasionally exceed a split's capacity.
+    excess = sum(max(0, multi_targets[i] - split_sizes[i]) for i in range(3))
+    multi_targets = [min(multi_targets[i], split_sizes[i]) for i in range(3)]
+    for _ in range(excess):
+        available = [i for i in active_splits if multi_targets[i] < split_sizes[i]]
+        selected = max(available, key=lambda i: (
+            total_multi * weights[i] / sum(weights) - multi_targets[i], -i,
+        ))
+        multi_targets[selected] += 1
+    strata_targets = [
+        (split_sizes[i] - multi_targets[i], multi_targets[i]) for i in range(3)
+    ]
+
+    label_targets = {}
+    if balance_labels:
+        for label, support in supports.items():
+            quota = proportional_counts(support, weights)
+            if support >= len(active_splits):
+                for missing in active_splits:
+                    if quota[missing]:
+                        continue
+                    donors = [i for i in active_splits if quota[i] > 1]
+                    donor = max(donors, key=lambda i: (quota[i], weights[i], -i))
+                    quota[donor] -= 1
+                    quota[missing] += 1
+            else:
+                quota = [0, 0, 0]
+                preferred = sorted(active_splits, key=lambda i: (-weights[i], i))
+                for i in preferred[:support]:
+                    quota[i] = 1
+            label_targets[label] = quota
+
+    descriptions = (
+        frame["cve-description"].tolist() if "cve-description" in frame
+        else list(range(total))
+    )
+    groups_by_description = {}
+    for index, description in enumerate(descriptions):
+        groups_by_description.setdefault(description, []).append(index)
+    groups = []
+    for indices in groups_by_description.values():
+        multi = sum(len(row_labels[i]) > 1 for i in indices)
+        labels = Counter(
+            label for i in indices for label in sorted(row_labels[i], key=numeric_order)
+        )
+        groups.append((indices, (len(indices) - multi, multi), labels))
+
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    # Place indivisible large groups first, then rare labels if requested.
+    groups.sort(key=lambda group: (
+        -len(group[0]),
+        min((supports[label] for label in group[2]), default=total) if balance_labels else 0,
+        -group[1][1],
+    ))
+    assigned_strata = [[0, 0] for _ in range(3)]
+    assigned_labels = [Counter() for _ in range(3)]
+    partitions = [[], [], []]
+    for indices, strata, labels in tqdm(
+        groups, desc="Splitting description groups", unit="group", dynamic_ncols=True,
+    ):
+        def score(split):
+            overflow = 0.0
+            fill = 0.0
+            for kind in range(2):
+                target = strata_targets[split][kind]
+                before = assigned_strata[split][kind] - target
+                after = before + strata[kind]
+                # Exceeding a stratum quota takes priority over CWE balancing.
+                overflow += (max(after, 0) ** 2 - max(before, 0) ** 2) / max(target, 1)
+                fill += (after ** 2 - before ** 2) / max(target, 1)
+            label_cost = 0.0
+            if balance_labels:
+                for label, count in labels.items():
+                    before = assigned_labels[split][label] - label_targets[label][split]
+                    label_cost += ((before + count) ** 2 - before ** 2) / supports[label]
+            return overflow, label_cost, fill
+
+        scores = {i: score(i) for i in active_splits}
+        best = min(scores.values())
+        selected = rng.choice([i for i in active_splits if scores[i] == best])
+        partitions[selected].extend(indices)
+        for kind in range(2):
+            assigned_strata[selected][kind] += strata[kind]
+        assigned_labels[selected].update(labels)
+    for partition in partitions:
+        rng.shuffle(partition)
+
+    names = ("train", "validation", "test")
+    def describe(counts):
+        return ", ".join(f"{names[i]}={counts[i]}" for i in range(3))
+
+    warnings = []
+    actual_sizes = [len(partition) for partition in partitions]
+    if actual_sizes != list(split_sizes):
+        warnings.append(
+            "Keeping identical-description groups intact yielded approximate split sizes. "
+            f"Targets: {describe(split_sizes)}. Actual: {describe(actual_sizes)}."
+        )
+    actual_multi = [counts[1] for counts in assigned_strata]
+    if actual_multi != multi_targets:
+        warnings.append(
+            "Multi-label groups yielded approximate quotas. "
+            f"Targets: {describe(multi_targets)}. Actual: {describe(actual_multi)}."
+        )
+    if balance_labels:
+        for label in sorted(supports, key=numeric_order):
+            actual = [counts[label] for counts in assigned_labels]
+            if supports[label] < len(active_splits):
+                warnings.append(
+                    f"{label}: {supports[label]} CVEs available; at least {len(active_splits)} "
+                    f"are needed to include it in every non-empty split. Assigned: {describe(actual)}."
+                )
+            elif actual != label_targets[label]:
+                warnings.append(
+                    f"{label}: balanced quota was {describe(label_targets[label])}, "
+                    "but identical-description groups and higher-priority multi-label quotas "
+                    f"yielded {describe(actual)}."
+                )
+    return partitions, warnings
+
+
 def balanced_partition_indices(
     frame: pd.DataFrame,
     percentages: tuple[Decimal, Decimal, Decimal],
     split_sizes: tuple[int, int, int],
     seed: int,
 ) -> tuple[list[list[int]], list[str]]:
-    """Assign CVEs to fixed-size splits while meeting per-CWE count targets."""
-    row_labels = [set(value) for value in frame["cwe-ids-list"].tolist()]
-    supports: Counter[str] = Counter(
-        label for labels in row_labels for label in labels
-    )
-    total = len(row_labels)
-    active_splits = [index for index, size in enumerate(split_sizes) if size > 0]
-    if total == 0:
-        return [[], [], []], []
-    if not active_splits:
-        raise DatasetError("Cannot balance a non-empty dataset across empty splits.")
-
-    weights = [
-        percentages[index] if index in active_splits else Decimal(0)
-        for index in range(3)
-    ]
-    targets: dict[str, list[int]] = {}
-    for label, support in supports.items():
-        quota = proportional_counts(support, weights)
-        if support >= len(active_splits):
-            # Give every non-empty split at least one example of this label.
-            for missing in active_splits:
-                if quota[missing] != 0:
-                    continue
-                donors = [index for index in active_splits if quota[index] > 1]
-                if not donors:
-                    break
-                donor = max(donors, key=lambda index: (quota[index], weights[index], -index))
-                quota[donor] -= 1
-                quota[missing] += 1
-        else:
-            # Spread scarce labels across as many requested splits as possible.
-            quota = [0, 0, 0]
-            preferred = sorted(active_splits, key=lambda index: (-weights[index], index))
-            for index in preferred[:support]:
-                quota[index] = 1
-        targets[label] = quota
-
-    rng = random.Random(seed)
-    tie_order = list(range(total))
-    rng.shuffle(tie_order)
-    tie_rank = {row_index: rank for rank, row_index in enumerate(tie_order)}
-    remaining = set(range(total))
-    remaining_label_counts = supports.copy()
-    assigned_by_label = {label: [0, 0, 0] for label in supports}
-    remaining_capacity = list(split_sizes)
-    assignments = [-1] * total
-
-    progress = tqdm(
-        total=total,
-        desc="Balancing dataset",
-        unit="CVE",
-        dynamic_ncols=True,
-    )
-    while remaining:
-        available_labels = [
-            label for label, count in remaining_label_counts.items() if count > 0
-        ]
-        selected_label = min(
-            available_labels,
-            key=lambda label: (
-                remaining_label_counts[label],
-                supports[label],
-                int(label.split("-")[1]),
-            ),
-        ) if available_labels else None
-
-        if selected_label is None:
-            candidates = sorted(remaining, key=tie_rank.__getitem__)
-        else:
-            candidates = [
-                index for index in remaining if selected_label in row_labels[index]
-            ]
-            candidates.sort(key=lambda index: (
-                -sum(
-                    1 / max(remaining_label_counts[label], 1)
-                    for label in sorted(
-                        row_labels[index], key=lambda value: int(value.split("-")[1])
-                    )
-                ),
-                tie_rank[index],
-            ))
-
-        if not candidates:
-            raise DatasetError("Could not assign all CVEs while balancing CWE labels.")
-
-        for row_index in candidates:
-            if row_index not in remaining:
-                continue
-            possible_splits = [
-                index for index, capacity in enumerate(remaining_capacity) if capacity > 0
-            ]
-            if not possible_splits:
-                raise DatasetError("Split capacities were exhausted before all CVEs were assigned.")
-
-            row_label_order = sorted(
-                row_labels[row_index], key=lambda value: int(value.split("-")[1])
-            )
-
-            def split_score(split_index: int) -> tuple[float, float, float]:
-                primary = 0
-                if selected_label is not None:
-                    primary = (
-                        targets[selected_label][split_index]
-                        - assigned_by_label[selected_label][split_index]
-                    )
-                secondary = sum(
-                    max(
-                        0,
-                        targets[label][split_index]
-                        - assigned_by_label[label][split_index],
-                    ) / supports[label]
-                    for label in row_label_order
-                )
-                capacity_fraction = (
-                    remaining_capacity[split_index] / split_sizes[split_index]
-                )
-                return primary, secondary, capacity_fraction
-
-            scores = {index: split_score(index) for index in possible_splits}
-            best_score = max(scores.values())
-            best_splits = [index for index in possible_splits if scores[index] == best_score]
-            selected_split = rng.choice(best_splits)
-
-            assignments[row_index] = selected_split
-            remaining_capacity[selected_split] -= 1
-            remaining.remove(row_index)
-            for label in row_labels[row_index]:
-                remaining_label_counts[label] -= 1
-                assigned_by_label[label][selected_split] += 1
-            progress.update()
-    progress.close()
-
-    partitions = [[], [], []]
-    for row_index, split_index in enumerate(assignments):
-        partitions[split_index].append(row_index)
-    for partition in partitions:
-        partition.sort(key=tie_rank.__getitem__)
-
-    warnings: list[str] = []
-    split_names = ("train", "validation", "test")
-    for label in sorted(supports, key=lambda value: int(value.split("-")[1])):
-        actual = assigned_by_label[label]
-        quota = targets[label]
-        if supports[label] < len(active_splits):
-            actual_text = ", ".join(
-                f"{split_names[index]}={actual[index]}" for index in range(3)
-            )
-            warnings.append(
-                f"{label}: {supports[label]} CVEs available; at least {len(active_splits)} "
-                f"are needed to include it in every non-empty split (one per split). "
-                f"Assigned: {actual_text}."
-            )
-        elif actual != quota:
-            required_text = ", ".join(
-                f"{split_names[index]}={quota[index]}" for index in range(3)
-            )
-            actual_text = ", ".join(
-                f"{split_names[index]}={actual[index]}" for index in range(3)
-            )
-            warnings.append(
-                f"{label}: {supports[label]} CVEs available; balanced quota was "
-                f"{required_text}, but overlapping labels/capacities yielded {actual_text}."
-            )
-    return partitions, warnings
+    """Add per-CWE balancing after exact-text grouping and multi-label balancing."""
+    return partition_indices(frame, percentages, split_sizes, seed, balance_labels=True)

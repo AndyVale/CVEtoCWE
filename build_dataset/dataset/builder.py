@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import random
 import sys
 from pathlib import Path
 
@@ -15,7 +14,7 @@ from build_dataset.cve_list.repository import find_local_cve_repo
 from build_dataset.dataset.csv import write_csv
 from build_dataset.dataset.cwe import load_view_cwes
 from build_dataset.dataset.splitting import (
-    balanced_partition_indices,
+    partition_indices,
     percentage_arg,
     resolve_percentages,
     split_counts,
@@ -81,7 +80,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--test-percentage", "--test-pct", dest="test_percentage",
                         type=percentage_arg, help="percentage assigned to test")
     parser.add_argument("--enforce-balance", action="store_true",
-                        help="balance each CWE label across the non-empty splits")
+                        help="also balance CWE labels after grouping exact text and balancing multi-label CVEs")
     parser.add_argument("--keep-filtered", action="store_true",
                         help="also write data/filtered.csv before the split")
     return parser.parse_args(argv)
@@ -103,26 +102,15 @@ def main(argv: list[str] | None = None) -> int:
             synthetic_path = resolve_synthetic_path(repo, args.synthetic)
             synthetic_frame = load_synthetic_csv(synthetic_path, allowed_cwes)
         counts = split_counts(len(frame), percentages)
-        train_count, validation_count, test_count = counts
-
-        if args.enforce_balance:
-            partitions, balance_warnings = balanced_partition_indices(
-                frame, percentages, counts, args.seed
-            )
-            train_frame, validation_frame, test_frame = [
-                frame.iloc[indices].reset_index(drop=True) for indices in partitions
-            ]
-            for warning in balance_warnings:
-                print(f"warning: {warning}", file=sys.stderr)
-        else:
-            indices = list(range(len(frame)))
-            random.Random(args.seed).shuffle(indices)
-            shuffled = frame.iloc[indices].reset_index(drop=True)
-            train_end = train_count
-            validation_end = train_count + validation_count
-            train_frame = shuffled.iloc[:train_end]
-            validation_frame = shuffled.iloc[train_end:validation_end]
-            test_frame = shuffled.iloc[validation_end:]
+        partitions, balance_warnings = partition_indices(
+            frame, percentages, counts, args.seed, balance_labels=args.enforce_balance,
+        )
+        train_frame, validation_frame, test_frame = [
+            frame.iloc[indices].reset_index(drop=True) for indices in partitions
+        ]
+        train_count, validation_count, test_count = map(len, partitions)
+        for warning in balance_warnings:
+            print(f"warning: {warning}", file=sys.stderr)
 
         output_dir.mkdir(parents=True, exist_ok=True)
         if synthetic_frame is not None:
@@ -151,13 +139,13 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"Matched CVEs: {len(frame)}")
         if synthetic_frame is None:
-            print(f"Train: {train_count} ({percentages[0]}%)")
+            print(f"Train: {train_count} (target {percentages[0]}%)")
         else:
-            print(f"Real train: {train_count} ({percentages[0]}%)")
+            print(f"Real train: {train_count} (target {percentages[0]}%)")
             print(f"Synthetic training examples: {len(synthetic_frame)}")
             print(f"Train CSV rows: {len(train_frame)}")
-        print(f"Validation: {validation_count} ({percentages[1]}%)")
-        print(f"Test: {test_count} ({percentages[2]}%)")
+        print(f"Validation: {validation_count} (target {percentages[1]}%)")
+        print(f"Test: {test_count} (target {percentages[2]}%)")
         print(f"Dataset files: {output_dir}")
         return 0
     except DatasetError as exc:

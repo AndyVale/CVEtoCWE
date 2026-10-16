@@ -155,6 +155,26 @@ class DatasetBuilderCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("must be a CSV filename, not a path", result.stderr)
 
+    def test_cli_keeps_cleaned_identical_descriptions_in_one_split(self) -> None:
+        write_record(
+            self.repo / "cves" / "2026" / "CVE-2026-0005.json",
+            "CVE-2026-0005", ["CWE-20", "CWE-79"],
+            "Improper input validation.\n\nMore detail.",
+        )
+        result = self.run_builder(self.output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        joined = []
+        for split in ("train", "val", "test"):
+            frame = pd.read_csv(self.output / f"{split}_dataset.csv")
+            ids = set(frame["cve-id"])
+            if "CVE-2026-0001" in ids or "CVE-2026-0005" in ids:
+                self.assertTrue({"CVE-2026-0001", "CVE-2026-0005"} <= ids)
+            joined.extend(frame.to_dict("records"))
+        self.assertEqual(len(joined), 4)
+        labels = {row["cve-id"]: json.loads(row["cwe-ids-list"]) for row in joined}
+        self.assertEqual(labels["CVE-2026-0001"], ["CWE-20"])
+        self.assertEqual(labels["CVE-2026-0005"], ["CWE-20", "CWE-79"])
+
     def test_balanced_split_spreads_supported_labels(self) -> None:
         frame = pd.DataFrame({
             "cwe-ids-list": [["CWE-20"]] * 3 + [["CWE-79"]] * 3,
