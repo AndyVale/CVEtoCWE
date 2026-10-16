@@ -93,6 +93,11 @@ class CachedBatchingTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "Training checks require PyTorch")
 class TrainingMetricsTests(unittest.TestCase):
+    def test_bfloat16_decisions_do_not_round_negative_logits_up_to_half(self):
+        metrics = MultilabelMetrics(1, "cpu")
+        metrics.update(torch.tensor([[-0.001]], dtype=torch.bfloat16), torch.ones(1, 1), torch.tensor(0.5))
+        self.assertEqual(metrics.compute()["micro"], 0.0)
+
     def test_streaming_metrics_match_independent_reference_with_unequal_batches(self):
         truth = torch.tensor([[1, 0, 0, 0], [1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0], [1, 0, 0, 0]])
         pred = torch.tensor([[1, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 1, 0, 0]])
@@ -167,7 +172,12 @@ class TrainingMetricsTests(unittest.TestCase):
 class NotebookTrainingTests(unittest.TestCase):
     def test_small_training_run_writes_metrics_and_updates_only_trainable_weights(self):
         import numpy as np
-        from transformers import AutoModel
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        from transformers import AutoModel, PreTrainedTokenizerFast
+
+        backend = Tokenizer(models.WordLevel({"[UNK]": 0, "[PAD]": 1, **{str(i): i + 1 for i in range(1, 10)}}, unk_token="[UNK]"))
+        backend.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", pad_token="[PAD]")
 
         class TinyEncoder(torch.nn.Module):
             def __init__(self):
@@ -191,8 +201,8 @@ class NotebookTrainingTests(unittest.TestCase):
                 "PROJECT_DIR": Path(temporary), "device": torch.device("cpu"),
                 "xtr": ["1", "2", "3", "4", "5"], "ytr": targets,
                 "xval": ["6", "7"], "yval": targets[:2],
-                "xts": ["8", "9"], "yts": targets[:2],
-                "rank": 8, "alpha": 16, "tokenizer": FakeTokenizer(),
+                "xts": ["8 8 8 8", "9 9"], "yts": targets[:2],
+                "rank": 8, "alpha": 16, "tokenizer": tokenizer,
             }
             def execute(index):
                 exec(compile("".join(notebook["cells"][index]["source"]), f"cell_{index}", "exec"), namespace)
@@ -212,6 +222,63 @@ class NotebookTrainingTests(unittest.TestCase):
             for name, weight in frozen.items():
                 self.assertTrue(torch.equal(weight, model.get_parameter(name)))
             self.assertTrue(any(not torch.equal(weight, model.get_parameter(name)) for name, weight in trainable.items()))
+
+            # Restore a known reference, then corrupt the current weights/settings.
+            checkpoint = torch.load(namespace["best_checkpoint_path"], weights_only=True)
+            model.load_state_dict(checkpoint["trainable_state_dict"], strict=False)
+            model.eval()
+            self.assertNotIn("test", namespace["datasets"])
+            reference_test = TokenizedCVEDataset(namespace["xts"], namespace["yts"], tokenizer, 8)
+            expected_ids, expected_mask, _ = CVECollator(tokenizer)([reference_test[i] for i in range(2)])
+            with torch.no_grad():
+                expected_logits = model(expected_ids, expected_mask)
+                for parameter in model.parameters():
+                    if parameter.requires_grad:
+                        parameter.zero_()
+            namespace["MAX_LENGTH"] = 1
+            namespace["tokenizer"] = FakeTokenizer()
+            with patch.object(AutoModel, "from_pretrained", side_effect=AssertionError("A second encoder must not be loaded")):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    execute(18)
+            self.assertIs(namespace["loaded_model"], model)
+            self.assertEqual(namespace["MAX_LENGTH"], 8)
+            self.assertEqual(namespace["datasets"]["test"].lengths, [4, 2])
+            ids, mask, _ = CVECollator(namespace["tokenizer"])([namespace["datasets"]["test"][i] for i in range(2)])
+            self.assertTrue(torch.equal(ids, expected_ids))
+            with torch.no_grad():
+                torch.testing.assert_close(model(ids, mask), expected_logits)
+            checkpoint["model_revision"] = "different-base"
+            torch.save(checkpoint, namespace["best_checkpoint_path"])
+            with self.assertRaisesRegex(ValueError, "model_revision"):
+                execute(18)
+
+    def test_empty_required_splits_fail_early_and_empty_test_is_skipped(self):
+        import csv
+        import numpy as np
+        import pandas as pd
+
+        notebook = json.loads((Path(__file__).resolve().parents[1] / "LoRA_CWE1003.ipynb").read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            for train_size, val_size, expected_error in ((0, 1, "Training split"), (1, 0, "Validation split"), (1, 1, None)):
+                for name, size in (("train", train_size), ("val", val_size), ("test", 0)):
+                    with (Path(temporary) / f"{name}_dataset.csv").open("w", newline="") as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(["cve-id", "cve-description", "cwe-ids-list"])
+                        for i in range(size):
+                            writer.writerow([f"CVE-{i}", "Example", '["CWE-20"]'])
+                namespace = {
+                    "pd": pd, "np": np, "Path": Path, "DATA_DIR": Path(temporary),
+                    "N": 1, "CWE2int": {"CWE-20": 0}, "CWE_LABELS": ["CWE-20"],
+                }
+                exec("".join(notebook["cells"][3]["source"]), namespace)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    if expected_error:
+                        with self.assertRaisesRegex(ValueError, expected_error):
+                            exec("".join(notebook["cells"][4]["source"]), namespace)
+                    else:
+                        exec("".join(notebook["cells"][4]["source"]), namespace)
+                        exec("".join(notebook["cells"][19]["source"]), namespace)
+                        self.assertIn("Test split is empty; skipping evaluation", output.getvalue())
 
 
 if __name__ == "__main__":

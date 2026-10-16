@@ -142,7 +142,11 @@ uv run python -m unittest discover -s tests -v
 ## Fine-tuning
 
 Run `LoRA_CWE1003.ipynb` from the repository root with the prepared files in
-`data/`. Its data helpers in `training_utils.py` tokenize each split once,
+`data/`. Fine-tuning requires nonempty training and validation splits; an empty
+test split is supported and skips test evaluation. The notebook validates this
+before loading the model.
+
+Its data helpers in `training_utils.py` tokenize each split once,
 cache unpadded token IDs in memory, and pad only when constructing a batch.
 Training batches group similar sequence lengths and shuffle between epochs
 using the configured seed. Validation and test batches use a deterministic
@@ -161,5 +165,12 @@ performance must be measured on the training machine.
 Progress updates are limited to once every two seconds. Each epoch also writes
 loss, F1, sample counts, and precision to a `.metrics.jsonl` file alongside its
 checkpoint in `saved_models/`.
+
+Best checkpoints include the model identity/configuration, maximum token length,
+and a reference to tokenizer files saved next to them. Evaluation checks that the
+existing encoder matches, restores its adapter/classifier weights in place, and
+loads the saved tokenizer and maximum length. Test tokenization happens only
+then, using the restored preprocessing. Keep the accompanying `.tokenizer/`
+directory with its checkpoint when moving it.
 
 The training-helper tests require PyTorch and are skipped when it is absent.

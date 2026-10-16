@@ -41,7 +41,7 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 ## Progress
 
 - Initial inspection: commit subjects use `add:` and `update:` prefixes. No applicable `AGENTS.md` was found. Untracked `.DS_Store` and `notes.md` are unrelated and must not be committed.
-- Planning file created before implementation. Synthetic redesign remains deferred; behavior questions above are pending.
+- Planning file created before implementation, initially with pending behavior questions; the user's answers are recorded under Confirmed behavior. Synthetic redesign remains deferred.
 - Planning committed as `833aeb8` (`add: plan dataset and fine-tuning fixes`).
 - Baseline: 8 of 9 existing tests pass. The pre-existing updater test expects `Updating CVE repository`, while the command reports `Updated CVE repository`; preserve this unrelated failure rather than changing updater behavior here.
 - Started the independent data-preparation group before the behavior-dependent splitting/correctness groups while awaiting the user's answers. Added unpadded token caching, seeded length buckets, and a padding-only collator; notebook training now sets the sampler epoch explicitly. Four focused tests pass (cache reuse, target alignment, coverage/seed behavior, padding reduction, and empty inputs).
@@ -53,3 +53,14 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 - Training-loop performance committed as `e459ebe` (`update: streamline training metrics and enable mixed precision`).
 - Dataset splitting implemented: exact equality of cleaned descriptions defines indivisible groups; every original row/label set is preserved; no fuzzy matching. All builds prioritize single-label/multi-label quotas, with optional per-CWE balancing secondary. Zero-target splits stay empty. CLI reports actual counts and warns about approximate quotas/sizes.
 - Dataset verification: six grouped-splitting regression tests, five builder tests, and four unchanged augmentation tests pass. In-memory audit of all 164,721 existing filtered rows gives 131,777/16,472/16,472 rows with zero exact-text overlap and multi-label shares of 8.0014%/8.0015%/8.0015% in both modes. Optional CWE balancing emits three warnings for unsatisfied secondary quotas. Existing CSVs were not rewritten.
+- Dataset splitting committed as `1147091` (`update: group identical descriptions and prioritize multi-label split balance`).
+- Notebook correctness implemented: required training/validation splits fail early with clear errors; empty test evaluation is skipped. Checkpoints persist actual model configuration and tokenizer files; evaluation validates the existing encoder, restores adapter/head weights in place, restores maximum length and tokenizer, and tokenizes test descriptions only at that point. Pooling reductions stay in float32 during autocasting.
+- Ten training/notebook checks now pass, including empty-split handling and a tokenizer/checkpoint prediction round trip with deliberately changed weights/preprocessing, no second encoder allocation, and rejection of a mismatched base revision. A BF16 decision-boundary regression avoids rounding negative logits into positive predictions; exported probabilities are computed in float32.
+- Final verification: 26 tests run, 25 pass, and only the pre-existing updater status-message assertion fails. All notebook code cells compile. A separate tiny actual ModernBERT encoder passes CPU BF16 forward/backward checks with finite trainable gradients and no gradients on frozen base weights. No full fine-tuning, model download, synthetic request, or generated-CSV rewrite was performed.
+
+## Next steps
+
+- Discuss the synthetic-generation flow and CLI before changing it. Decide how the generation command receives the real training split and how generated rows are written/appended without changing validation/test files.
+- After that agreement, rework the generator so prompt examples and per-CWE support counts come exclusively from real training rows. Preserve the agreed one-CWE request isolation and add tests proving validation/test descriptions never reach the generator.
+- Decide how to handle existing synthetic files that lack training-split provenance, then regenerate the real splits and training-only synthetic data under the agreed flow. Current on-disk CSVs still predate these fixes.
+- Benchmark accelerator mixed precision and training throughput on the actual training machine when available; this environment exposes CPU only.

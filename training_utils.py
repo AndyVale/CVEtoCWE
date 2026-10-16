@@ -105,7 +105,8 @@ class MultilabelMetrics:
     @torch.no_grad()
     def update(self, logits, labels, loss):
         truth = labels > 0.5
-        predictions = torch.sigmoid(logits) >= 0.5
+        # Equivalent to sigmoid >= 0.5 without low-precision rounding near zero.
+        predictions = logits >= 0
         tp = predictions & truth
         fp = predictions & ~truth
         fn = ~predictions & truth
