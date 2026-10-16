@@ -1,0 +1,44 @@
+# Agent notes
+
+## Agreed scope (2026-10-16)
+
+- Review and modify `LoRA_CWE1003.ipynb` only. The removed notebook copy is out of scope.
+- Fix leakage by grouping identical descriptions during splitting. Preserve distinct CVEs with near-duplicate descriptions; do not add fuzzy matching.
+- Approximately distribute multi-label CVEs across the requested splits.
+- Handle empty validation/test splits and restore checkpoint preprocessing consistently.
+- Implement all five agreed inefficiency fixes: cache unpadded tokens and bucket by length; accumulate metrics on the device; add supported mixed precision; reuse the existing model for evaluation; throttle progress and save structured epoch metrics.
+- Defer the synthetic-generation flow and CLI redesign until discussion with the user. The agreed direction is to split real CVEs first and use only real training data for generation, support counts, and prompt examples.
+- Do not address the excluded experiment-log/configuration and dependency-installation findings (bugs 4 and 5 in the report).
+- Do not implement the report's separate "possible improvements" (threshold tuning, F1 checkpoint selection, ablations, etc.) without a new request.
+- Ask about unclear behavior before implementing it. Do not decide product/CLI semantics silently.
+- Preserve unrelated user files and existing generated datasets. Do not run full fine-tuning or rebuild the full CVE corpus as part of routine verification.
+
+## Planned commit groups
+
+Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, with a separate commit for each logical group. Stage only intended files and update this log in each implementation commit.
+
+1. **Planning** — record scope, questions, implementation sequence, and validation.
+2. **Dataset splitting** — keep exact-description groups within one split; distribute multi-label CVEs approximately; retain seed determinism, every original CVE row, existing optional per-CWE balancing, and useful warnings when grouping prevents exact quotas. Add regression tests and document the confirmed behavior.
+3. **Notebook correctness** — handle zero-sized optional splits and checkpoint selection according to the user's confirmed policy; restore tokenizer and maximum length from checkpoint settings; reuse the trained model for evaluation rather than allocating another encoder. Verify preprocessing and checkpoint restoration.
+4. **Data preparation performance** — tokenize once without padding; use deterministic length-aware batches with shuffled training batches; retain correct sample/target correspondence during evaluation. Measure padding and test complete coverage, reproducibility, and empty splits.
+5. **Training-loop performance** — accumulate loss and F1 sufficient statistics on the device; add hardware-appropriate mixed precision and gradient scaling; throttle notebook progress; persist epoch metrics. Verify numerical agreement, gradient updates, and precision fallbacks with a small local model.
+
+## Questions to settle before dependent changes
+
+- Exact-description groups can make exact row-count targets impossible: confirm whether to preserve all rows together and allow approximate split sizes.
+- Confirm whether approximate multi-label balancing should apply to every build or only with `--enforce-balance`.
+- Confirm expected training/checkpoint behavior when validation is empty (final-epoch checkpoint versus a clear requirement for nonempty validation). Empty test evaluation can be skipped.
+
+## Validation plan
+
+- Run the existing dataset/augmentation unit tests as a baseline, then relevant regression tests for changed behavior.
+- Check no exact description crosses split boundaries, all original rows remain present once, near-duplicates remain distinct, requested empty splits stay empty, and seeds are reproducible.
+- Check multi-label proportions and per-CWE support on representative fixtures, including duplicate groups, rare labels, and conflicting labels attached to identical text.
+- Compile notebook code cells and execute meaningful small-model/cached-tokenizer checks without downloading a model or starting a full training run.
+- Check metrics against an independent reference, tokenization caching and batch alignment, checkpoint prediction equivalence, and supported precision branches.
+- Review each diff and commit each completed logical group. Record checks and remaining work below.
+
+## Progress
+
+- Initial inspection: commit subjects use `add:` and `update:` prefixes. No applicable `AGENTS.md` was found. Untracked `.DS_Store` and `notes.md` are unrelated and must not be committed.
+- Planning file created before implementation. Synthetic redesign remains deferred; behavior questions above are pending.
