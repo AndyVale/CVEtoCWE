@@ -284,7 +284,7 @@ class NotebookTrainingTests(unittest.TestCase):
                         writer = csv.writer(stream)
                         writer.writerow(["cve-id", "cve-description", "cwe-ids-list"])
                         for i in range(size):
-                            writer.writerow([f"CVE-{i}", "Example", '["CWE-20"]'])
+                            writer.writerow([f"CVE-{i}", f"Example {name} {i}", '["CWE-20"]'])
                 namespace = {
                     "pd": pd, "np": np, "Path": Path, "DATA_DIR": Path(temporary),
                     "N": 1, "CWE2int": {"CWE-20": 0}, "CWE_LABELS": ["CWE-20"],
@@ -298,6 +298,32 @@ class NotebookTrainingTests(unittest.TestCase):
                         exec("".join(notebook["cells"][4]["source"]), namespace)
                         exec("".join(notebook["cells"][19]["source"]), namespace)
                         self.assertIn("Test split is empty; skipping evaluation", output.getvalue())
+
+    def test_overlapping_splits_fail_before_training_but_near_duplicates_are_allowed(self):
+        import csv
+        import numpy as np
+        import pandas as pd
+
+        notebook = json.loads((Path(__file__).resolve().parents[1] / "LoRA_CWE1003.ipynb").read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            namespace = {
+                "pd": pd, "np": np, "Path": Path, "DATA_DIR": Path(temporary),
+                "N": 1, "CWE2int": {"CWE-20": 0}, "CWE_LABELS": ["CWE-20"],
+            }
+            for validation_description in ("Shared description.", "Shared description!"):
+                for split, text in (("train", "Shared description."), ("val", validation_description), ("test", None)):
+                    with (Path(temporary) / f"{split}_dataset.csv").open("w", newline="") as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(["cve-id", "cve-description", "cwe-ids-list"])
+                        if text is not None:
+                            writer.writerow([f"CVE-{split}", text, '["CWE-20"]'])
+                exec("".join(notebook["cells"][3]["source"]), namespace)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    if validation_description.endswith("."):
+                        with self.assertRaisesRegex(ValueError, "identical descriptions.*updated dataset builder"):
+                            exec("".join(notebook["cells"][4]["source"]), namespace)
+                    else:
+                        exec("".join(notebook["cells"][4]["source"]), namespace)
 
 
 if __name__ == "__main__":
