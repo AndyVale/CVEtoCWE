@@ -37,7 +37,9 @@ def canonical_cwe_ids(value: Any, *, allow_bare_number: bool = False) -> set[str
 def load_view_cwes(csv_path: Path) -> set[str]:
     """Read the fixed CWE-1003 identifiers from the CSV's first column."""
     try:
-        frame = pd.read_csv(csv_path, usecols=[0], dtype=str, encoding="utf-8-sig")
+        frame = pd.read_csv(
+            csv_path, usecols=[0], dtype=str, encoding="utf-8-sig", skipinitialspace=True,
+        )
     except (OSError, pd.errors.ParserError, UnicodeError, ValueError) as exc:
         raise DatasetError(f"Cannot read CWE list {csv_path}: {exc}") from exc
 
@@ -58,7 +60,10 @@ def load_view_definitions(csv_path: Path) -> dict[str, CweDefinition]:
     descriptions in column 5, despite the intervening headers being shifted.
     """
     try:
-        frame = pd.read_csv(csv_path, dtype=str, encoding="utf-8-sig", keep_default_na=False)
+        frame = pd.read_csv(
+            csv_path, dtype=str, encoding="utf-8-sig", keep_default_na=False,
+            skipinitialspace=True,
+        )
     except (OSError, pd.errors.ParserError, UnicodeError, ValueError) as exc:
         raise DatasetError(f"Cannot read CWE metadata {csv_path}: {exc}") from exc
 

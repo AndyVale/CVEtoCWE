@@ -170,6 +170,25 @@ class TrainingMetricsTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH and importlib.util.find_spec("transformers"), "Notebook checks require the training stack")
 class NotebookTrainingTests(unittest.TestCase):
+    def test_initialization_loads_labels_from_a_padded_csv_header(self):
+        notebook = json.loads((Path(__file__).resolve().parents[1] / "LoRA_CWE1003.ipynb").read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            table = Path(temporary) / "1003.csv"
+            table.write_text(
+                '\ufeffID  , CWE-ID , Name , Weakness Abstraction , Status , Description \n'
+                + ''.join(
+                    f' {i:4} , "Name, {i}" , Class , Stable , "Definition, {i}" , extended\n'
+                    for i in range(130, 0, -1)
+                ),
+                encoding="utf-8",
+            )
+            namespace = {}
+            with patch.object(Path, "cwd", return_value=Path(temporary)), contextlib.redirect_stdout(io.StringIO()):
+                exec("".join(notebook["cells"][2]["source"]), namespace)
+            self.assertEqual(namespace["N"], 130)
+            self.assertEqual(namespace["CWE_LABELS"], [f"CWE-{i}" for i in range(1, 131)])
+            self.assertEqual(namespace["CWE2int"]["CWE-20"], 19)
+
     def test_small_training_run_writes_metrics_and_updates_only_trainable_weights(self):
         import numpy as np
         from tokenizers import Tokenizer, models, pre_tokenizers

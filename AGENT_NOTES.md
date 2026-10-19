@@ -64,3 +64,12 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 - After that agreement, rework the generator so prompt examples and per-CWE support counts come exclusively from real training rows. Preserve the agreed one-CWE request isolation and add tests proving validation/test descriptions never reach the generator.
 - Decide how to handle existing synthetic files that lack training-split provenance, then regenerate the real splits and training-only synthetic data under the agreed flow. Current on-disk CSVs still predate these fixes.
 - Benchmark accelerator mixed precision and training throughput on the actual training machine when available; this environment exposes CPU only.
+
+## Follow-up: CWE CSV loading (2026-10-19)
+
+- Reported notebook failure: at first inspection the CSV header was `ID  `, so selecting the literal `ID` failed. The padded export also put whitespace before quoted fields, requiring `skipinitialspace=True` for correct parsing.
+- Plan: use the existing shared first-column CWE-ID loader in the notebook, update shared CSV readers to recognize quoted fields after delimiter spacing, and preserve numeric label ordering and the 130-label assertion.
+- Verify ordinary and whitespace-padded/BOM exports, quoted commas in CWE definitions, and the notebook's initialization cell. Check the actual local CSV loads all 130 labels. Preserve the user's uncommitted `1003.csv` changes and commit only the loader/notebook fix, regression checks, and these notes.
+- Implemented: the notebook now uses the shared first-column identifier loader; both shared CWE readers accept delimiter spacing before quoted fields. Added regression cases for standard and padded/BOM exports, quoted commas, and execution of the notebook initialization cell with all 130 labels.
+- A later inspection found `1003.csv` back to its committed formatting with no git diff; the agent did not write to that file and cannot determine what changed its formatting. Actual local CSV and notebook initialization load all 130 labels successfully.
+- Verification: 29 tests run, 28 pass, and only the previously documented updater status-message assertion fails. Notebook code cells compile. No model download or full fine-tuning was run.
