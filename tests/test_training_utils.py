@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import ast
 import contextlib
 import io
 import json
@@ -168,6 +169,53 @@ class TrainingMetricsTests(unittest.TestCase):
         handle.remove()
 
 
+@unittest.skipUnless(HAS_TORCH, "Focal-loss checks require PyTorch")
+class FocalLossTests(unittest.TestCase):
+    def setUp(self):
+        notebook = json.loads((Path(__file__).resolve().parents[1] / "LoRA_CWE1003.ipynb").read_text())
+        source = ast.parse("".join(notebook["cells"][14]["source"]))
+        definition = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "SigmoidFocalLoss")
+        namespace = {"torch": torch, "nn": torch.nn, "F": torch.nn.functional}
+        exec(compile(ast.Module(body=[definition], type_ignores=[]), "focal_loss", "exec"), namespace)
+        self.loss_class = namespace["SigmoidFocalLoss"]
+
+    def test_zero_gamma_matches_weighted_bce_and_its_gradients(self):
+        logits = torch.tensor([[-2.0, 1.0], [0.5, -0.7]], requires_grad=True)
+        targets = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        weights = torch.tensor([3.0, 7.0])
+        focal = self.loss_class(gamma=0, pos_weight=weights)(logits, targets)
+        reference = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets, pos_weight=weights)
+        torch.testing.assert_close(focal, reference)
+        torch.testing.assert_close(torch.autograd.grad(focal, logits)[0], torch.autograd.grad(reference, logits)[0])
+
+    def test_focal_factor_uses_probabilities_without_positive_weights(self):
+        logits = torch.zeros(2, 2)
+        targets = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        weights = torch.tensor([3.0, 10.0])
+        reference = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets, pos_weight=weights)
+        # At zero logits p_t is 0.5 for every label, independently of its weight.
+        torch.testing.assert_close(self.loss_class(2, weights)(logits, targets), reference * 0.25)
+
+    def test_easy_examples_are_downweighted_more_than_hard_examples(self):
+        targets = torch.tensor([[1.0, 0.0]])
+        easy, hard = torch.tensor([[4.0, -4.0]]), torch.zeros(1, 2)
+        criterion = self.loss_class(2)
+        easy_ratio = criterion(easy, targets) / torch.nn.functional.binary_cross_entropy_with_logits(easy, targets)
+        hard_ratio = criterion(hard, targets) / torch.nn.functional.binary_cross_entropy_with_logits(hard, targets)
+        self.assertLess(easy_ratio.item(), hard_ratio.item())
+
+    def test_extreme_bfloat16_logits_have_finite_loss_and_gradients(self):
+        logits = torch.tensor([[-1000.0, 1000.0, 1000.0, -1000.0]], dtype=torch.bfloat16, requires_grad=True)
+        targets = torch.tensor([[1.0, 0.0, 1.0, 0.0]])
+        criterion = self.loss_class(2, torch.tensor([5.0, 2.0, 7.0, 3.0]))
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = criterion(logits, targets)
+        loss.backward()
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(torch.isfinite(logits.grad).all())
+
+
 @unittest.skipUnless(HAS_TORCH and importlib.util.find_spec("transformers"), "Notebook checks require the training stack")
 class NotebookTrainingTests(unittest.TestCase):
     def test_initialization_loads_labels_from_a_padded_csv_header(self):
@@ -237,13 +285,16 @@ class NotebookTrainingTests(unittest.TestCase):
             records = [json.loads(line) for line in namespace["metrics_path"].read_text().splitlines()]
             self.assertEqual(len(records), 3)
             self.assertEqual(records[-1]["train"]["examples"], 5)
+            self.assertEqual(records[-1]["loss_config"], namespace["loss_config"])
             self.assertTrue(namespace["best_checkpoint_path"].is_file())
+            self.assertIn("_focal_g2_", namespace["best_checkpoint_path"].name)
             for name, weight in frozen.items():
                 self.assertTrue(torch.equal(weight, model.get_parameter(name)))
             self.assertTrue(any(not torch.equal(weight, model.get_parameter(name)) for name, weight in trainable.items()))
 
             # Restore a known reference, then corrupt the current weights/settings.
             checkpoint = torch.load(namespace["best_checkpoint_path"], weights_only=True)
+            self.assertEqual(checkpoint["loss_config"], {"name": "sigmoid_focal", "gamma": 2.0, "pos_weight_cap": 10.0})
             model.load_state_dict(checkpoint["trainable_state_dict"], strict=False)
             model.eval()
             self.assertNotIn("test", namespace["datasets"])

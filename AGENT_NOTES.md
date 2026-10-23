@@ -84,3 +84,13 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 - Requested from Colab: final-model evaluation on 32 training batches in eval mode, plus GPU/precision/runtime versions. Use that evidence to distinguish genuine generalization failure from optimization/precision instability before changing training settings. Synthetic-generation redesign remains deferred.
 - User lost the Colab session, so the final-model probe cannot be performed. Do not attribute the observed gap conclusively to overfitting, precision, or learning rates. User requested the builder command to regenerate real CSVs next.
 - Preflight implemented and verified: the existing CSVs are rejected before model loading because train/validation share 765 distinct descriptions; exact-overlap and near-duplicate regression cases pass. All 12 training/notebook helper tests pass. Existing CSVs, saved training artifacts, and user-generated notebook outputs were preserved.
+
+## Experiment: sigmoid focal loss (2026-10-23)
+
+- User requested a small notebook change to try focal loss and distinguish the saved model by name.
+- Plan: add a self-contained, multi-label sigmoid focal loss with configurable `FOCAL_GAMMA = 2.0`, retaining the current positive-class weights. Compute the focal factor from unweighted probabilities, multiply the elementwise weighted BCE, and average. Use float32 loss arithmetic under autocast. No new dependency or other training-hyperparameter change is needed.
+- Include `focal_g2` (derived from the configured gamma) in the checkpoint stem, so its best checkpoint, tokenizer directory, and metrics log all use distinct names. Record the loss configuration with checkpoints and epoch metrics.
+- Verify gamma=0 matches weighted BCE, gamma=2 downweights easy examples and uses the correct factor with positive weights, extreme logits/backpropagation remain finite, and the tiny notebook run saves/restores the renamed focal checkpoint.
+- Preserve the user's saved notebook outputs and the unrelated staged `notes.md`; commit only the focal experiment source, focused tests, and these notes.
+- Implemented in the notebook: positive-weighted sigmoid focal loss with gamma 2, float32 loss arithmetic, a `focal_g2` filename tag, and loss metadata in checkpoints/metrics. Optimizer settings and model architecture are unchanged.
+- Verification: all 16 training/notebook helper tests pass, including four focal-loss checks and the tiny training/save/reload integration. Notebook code cells compile. No full fine-tuning or comparison of trained-model performance was run.
