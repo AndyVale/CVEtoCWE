@@ -94,3 +94,12 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 - Preserve the user's saved notebook outputs and the unrelated staged `notes.md`; commit only the focal experiment source, focused tests, and these notes.
 - Implemented in the notebook: positive-weighted sigmoid focal loss with gamma 2, float32 loss arithmetic, a `focal_g2` filename tag, and loss metadata in checkpoints/metrics. Optimizer settings and model architecture are unchanged.
 - Verification: all 16 training/notebook helper tests pass, including four focal-loss checks and the tiny training/save/reload integration. Notebook code cells compile. No full fine-tuning or comparison of trained-model performance was run.
+
+## Follow-up: ROC plotting (2026-10-23)
+
+- User requested a ROC plotting cell. The focal experiment has been renamed to `LoRA_CWE1003_focal.ipynb`; its existing cell sources match the committed notebook. Use that current filename and preserve saved execution outputs.
+- Plan: append one cell after test evaluation, reusing continuous `all_probabilities` and aligned `all_labels` without another model pass. Plot micro ROC over all CVE/CWE pairs, a macro ROC over CWEs with both positive and negative examples, the chance baseline, and the micro operating point at 0.5. Report excluded labels and skip empty test data. Add matplotlib to notebook installation.
+- Verify the cell offline with small score/label fixtures, including absent/constant labels and an empty test split, and compile the notebook sources. Commit the source change and these notes using the existing convention, preserving unrelated staged files and user execution outputs.
+- Implemented the final plotting cell and matplotlib installation. Macro interpolation preserves both sides of vertical ROC steps; its plotted area agrees with mean per-CWE AUC. The prediction threshold remains 0.5.
+- Verification: offline fixtures pass for known AUC/threshold coordinates, labels with no positives/no negatives, no eligible macro labels, a single-class pooled target, and empty test data. All notebook code cells compile; the rendered fixture plot was inspected. No training or model inference was run.
+- Commit the notebook under its current focal filename, carrying the existing rename but staging only source changes against the previous notebook. Keep user execution outputs in the working file and leave unrelated staged `notes.md` untouched.
