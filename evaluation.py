@@ -16,6 +16,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_arguments(parser)
     parser.add_argument("--report-only", action="store_true", help="Show validation.json without loading models or changing results")
+    parser.add_argument("--skip-train", action="store_true", help="Evaluate validation only; do not load or evaluate training data")
     args = parser.parse_args(argv)
     context = "setup"
     try:
@@ -25,7 +26,8 @@ def main(argv=None):
             return 0
         experiments = discover_experiments(args.results_dir)
         device = select_device(args.device)
-        for filename in ("train_dataset.csv", "val_dataset.csv"):
+        filenames = ["val_dataset.csv"] if args.skip_train else ["train_dataset.csv", "val_dataset.csv"]
+        for filename in filenames:
             if not (args.data_dir / filename).is_file():
                 raise ValueError(f"Missing data file: {args.data_dir / filename}")
         results = {}
@@ -42,8 +44,11 @@ def main(argv=None):
                 threshold = best_threshold(targets, scores)
                 validation_metrics = evaluate_scores(targets, scores, threshold)
                 del scores, targets
-                train = load_split(args.data_dir / "train_dataset.csv", labels)
-                train_metrics = evaluate_split(experiment, train, args.batch_size, threshold, f"{name}: train")
+                train_fingerprint = train_metrics = None
+                if not args.skip_train:
+                    train = load_split(args.data_dir / "train_dataset.csv", labels)
+                    train_metrics = evaluate_split(experiment, train, args.batch_size, threshold, f"{name}: train")
+                    train_fingerprint = train.fingerprint
                 if sha256_file(checkpoint_path) != checkpoint_hash:
                     raise ValueError("Checkpoint changed during evaluation; rerun with a stable checkpoint")
                 results[name] = {
@@ -56,7 +61,7 @@ def main(argv=None):
                         "resolved_model_revision": getattr(experiment.model.encoder.config, "_commit_hash", None),
                     },
                     "device": str(device), "precision": "float32",
-                    "data": {"train": train.fingerprint, "validation": validation.fingerprint},
+                    "data": {"train": train_fingerprint, "validation": validation.fingerprint},
                     "train": train_metrics, "validation": validation_metrics,
                 }
                 atomic_write_json(output_path, results)

@@ -81,6 +81,16 @@ class CVEtoCWE_LoRa(nn.Module):
         return self.head(pooled)
 
 
+@torch.no_grad()
+def merge_lora_layers(model):
+    """Fold B @ A into each base weight once; never modify saved checkpoints."""
+    for name, module in list(model.named_modules()):
+        if name and isinstance(module, LoRa):
+            module.nnmodule.weight.add_(module.lora.B.weight @ module.lora.A.weight, alpha=module.lora.scaling)
+            parent_name, _, child_name = name.rpartition(".")
+            setattr(model.get_submodule(parent_name), child_name, module.nnmodule)
+
+
 def sha256_file(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -167,7 +177,10 @@ def load_experiment(checkpoint_path, device):
         tokenizer = AutoTokenizer.from_pretrained(
             checkpoint["model_name"], revision=checkpoint.get("model_revision"), token=False,
         )
-    model.to(device=device, dtype=torch.float32)
+    model.float()
+    merge_lora_layers(model)
+    model.requires_grad_(False)
+    model.to(device=device)
     model.eval()
     return LoadedExperiment(model, tokenizer, checkpoint, torch.device(device))
 
@@ -210,7 +223,7 @@ def load_split(path, label_ids):
     })
 
 
-def iter_predictions(experiment, data, batch_size, description):
+def _prediction_batches(experiment, data, batch_size, description):
     dataset = TokenizedCVEDataset(
         data.descriptions, data.targets, experiment.tokenizer, experiment.checkpoint["max_length"],
     )
@@ -220,6 +233,7 @@ def iter_predictions(experiment, data, batch_size, description):
         pin_memory=(experiment.device.type == "cuda"),
     )
     experiment.model.eval()
+    invalid_logits = torch.zeros((), dtype=torch.bool, device=experiment.device)
     for ids, mask, labels in tqdm(loader, desc=description, mininterval=2.0):
         with torch.inference_mode():
             logits = experiment.model(
@@ -228,16 +242,23 @@ def iter_predictions(experiment, data, batch_size, description):
             )
             if logits.shape != labels.shape:
                 raise ValueError(f"Model output shape {tuple(logits.shape)} does not match labels {tuple(labels.shape)}")
-            if not torch.isfinite(logits).all():
-                raise ValueError("Model produced non-finite logits")
-            scores = torch.sigmoid(logits.float()).cpu().numpy()
+            invalid_logits.logical_or_(~torch.isfinite(logits).all())
+            scores = torch.sigmoid(logits.float())
         # The sampler changes row order: return the targets from the same batch.
-        yield scores, labels.numpy().astype(np.int8)
+        yield scores, labels
+    # Check once per split instead of synchronizing the accelerator every batch.
+    if invalid_logits.item():
+        raise ValueError("Model produced non-finite logits")
+
+
+def iter_predictions(experiment, data, batch_size, description):
+    for scores, labels in _prediction_batches(experiment, data, batch_size, description):
+        yield scores.cpu().numpy(), labels.numpy().astype(np.int8)
 
 
 def predict_split(experiment, data, batch_size, description):
-    scores, labels = zip(*iter_predictions(experiment, data, batch_size, description))
-    return np.concatenate(scores), np.concatenate(labels)
+    scores, labels = zip(*_prediction_batches(experiment, data, batch_size, description))
+    return torch.cat(scores).cpu().numpy(), torch.cat(labels).numpy().astype(np.int8)
 
 
 def confusion_counts(labels, predictions):
@@ -276,14 +297,24 @@ def best_threshold(labels, scores):
         raise ValueError("Threshold search requires nonempty, matching 2D targets and scores")
     if not np.isin(labels, (0, 1)).all() or not np.isfinite(scores).all() or ((scores < 0) | (scores > 1)).any():
         raise ValueError("Threshold search requires binary targets and finite probabilities in [0, 1]")
-    best, best_f1 = None, -1.0
-    for step in range(101):
-        threshold = step / 100  # Python float keeps comparison consistent with inference.
-        counts = confusion_counts(labels, scores >= threshold)
-        score = metrics_from_counts(counts)["weighted"]["f1"]
-        if score >= best_f1:  # Ascending grid; exact ties select the higher threshold.
-            best, best_f1 = threshold, score
-    return best
+    # Match NumPy's comparison with Python-float thresholds, including float32
+    # rounding at grid boundaries. Integer probabilities compare in float64.
+    dtype = scores.dtype if np.issubdtype(scores.dtype, np.floating) else np.float64
+    grid = (np.arange(101) / 100).astype(dtype)
+    last_positive_step = np.searchsorted(grid, scores, side="right") - 1
+    keys = last_positive_step + np.arange(labels.shape[1]) * 101
+    total_histogram = np.bincount(keys.ravel(), minlength=labels.shape[1] * 101).reshape(-1, 101).T
+    positive_histogram = np.bincount(keys[labels.astype(bool)], minlength=labels.shape[1] * 101).reshape(-1, 101).T
+    predicted = total_histogram[::-1].cumsum(axis=0)[::-1]
+    true_positive = positive_histogram[::-1].cumsum(axis=0)[::-1]
+    support = labels.sum(axis=0, dtype=np.int64)
+    denominator = predicted + support
+    per_label_f1 = np.divide(
+        2 * true_positive, denominator, out=np.zeros_like(denominator, dtype=np.float64), where=denominator != 0,
+    )
+    weighted_f1 = (per_label_f1 * support).sum(axis=1) / max(int(support.sum()), 1)
+    # Ascending grid; exact ties select the higher threshold.
+    return int(np.flatnonzero(weighted_f1 == weighted_f1.max())[-1]) / 100
 
 
 def evaluate_scores(labels, scores, threshold):
@@ -291,12 +322,18 @@ def evaluate_scores(labels, scores, threshold):
 
 
 def evaluate_split(experiment, data, batch_size, threshold, description):
-    counts = np.zeros((3, len(experiment.checkpoint["label_ids"])), dtype=np.int64)
+    counts = torch.zeros((3, len(experiment.checkpoint["label_ids"])), dtype=torch.int64, device=experiment.device)
     samples = 0
-    for scores, labels in iter_predictions(experiment, data, batch_size, description):
-        counts += confusion_counts(labels, scores >= threshold)
+    for scores, labels in _prediction_batches(experiment, data, batch_size, description):
+        truth = labels.to(experiment.device, non_blocking=True).bool()
+        predictions = scores >= threshold
+        counts += torch.stack((
+            (truth & predictions).sum(dim=0),
+            (~truth & predictions).sum(dim=0),
+            (truth & ~predictions).sum(dim=0),
+        ))
         samples += len(labels)
-    return {"samples": samples, **metrics_from_counts(counts)}
+    return {"samples": samples, **metrics_from_counts(counts.cpu().numpy())}
 
 
 def atomic_write_json(path, value):
@@ -340,11 +377,16 @@ def print_comparison(results):
     for average in AVERAGES:
         rows = []
         for name, result in sorted(results.items(), key=lambda item: (-item[1]["validation"][average]["f1"], item[0])):
-            values = [result[split][average][metric] for split in ("train", "validation") for metric in ("precision", "recall", "f1")]
-            rows.append([name, f"{result['threshold']:.2f}", *(f"{value:.4f}" for value in values)])
+            values = []
+            for split in ("train", "validation"):
+                metrics = result.get(split)
+                values.extend(f"{metrics[average][metric]:.4f}" if metrics else "--" for metric in ("precision", "recall", "f1"))
+            rows.append([name, f"{result['threshold']:.2f}", *values])
         print_table(f"{average.title()} metrics — sorted by validation F1", [
             "Model", "Threshold", "Train P", "Train R", "Train F1", "Val P", "Val R", "Val F1",
         ], rows)
+    if any(not result.get("train") for result in results.values()):
+        print("\n--: training evaluation was skipped.")
 
 
 def print_test_metrics(name, threshold, metrics):

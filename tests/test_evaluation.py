@@ -38,7 +38,7 @@ class MetricTests(unittest.TestCase):
 
     def test_grid_matches_brute_force_including_ties_and_exact_boundaries(self):
         rng = np.random.default_rng(42)
-        for dtype in (np.float32, np.float64):
+        for dtype in (np.float16, np.float32, np.float64):
             labels = rng.integers(0, 2, size=(15, 4), dtype=np.int8)
             scores = (rng.integers(0, 101, size=labels.shape) / 100).astype(dtype)
             # Explicit scores of zero and one exercise grid endpoints.
@@ -54,6 +54,36 @@ class MetricTests(unittest.TestCase):
         self.assertEqual(utils.best_threshold(labels, scores), .8)  # Every threshold (.2, .8] ties.
         self.assertEqual(utils.best_threshold(np.zeros((2, 1)), np.zeros((2, 1))), 1)
         self.assertEqual(utils.best_threshold(np.ones((2, 1)), np.zeros((2, 1))), 0)
+
+    def test_grid_rounding_matches_brute_force_next_to_every_boundary(self):
+        rng = np.random.default_rng(7)
+        for dtype in (np.float16, np.float32, np.float64):
+            grid = (np.arange(1, 100) / 100).astype(dtype)
+            scores = np.column_stack((
+                grid, np.nextafter(grid, dtype(0)), np.nextafter(grid, dtype(1)),
+            ))
+            labels = rng.integers(0, 2, size=scores.shape, dtype=np.int8)
+            reference = [
+                (utils.metrics_from_counts(utils.confusion_counts(labels, scores >= step / 100))["weighted"]["f1"], step / 100)
+                for step in range(101)
+            ]
+            self.assertEqual(utils.best_threshold(labels, scores), max(reference)[1])
+
+    def test_merging_nonzero_adapters_preserves_predictions_and_is_idempotent(self):
+        torch.manual_seed(17)
+        layer = utils.LoRa(torch.nn.Linear(8, 12), rank=3, alpha=6)
+        with torch.no_grad():
+            layer.lora.B.weight.normal_(std=.1)
+        model = torch.nn.Sequential(layer).eval()
+        inputs = torch.randn(2, 5, 8)
+        with torch.inference_mode():
+            expected = model(inputs)
+            utils.merge_lora_layers(model)
+            self.assertIsInstance(model[0], torch.nn.Linear)
+            torch.testing.assert_close(model(inputs), expected)
+            merged_weight = model[0].weight.clone()
+            utils.merge_lora_layers(model)
+            torch.testing.assert_close(model[0].weight, merged_weight, rtol=0, atol=0)
 
     def test_invalid_search_inputs_fail(self):
         for labels, scores in ((np.empty((0, 2)), np.empty((0, 2))),
@@ -91,6 +121,10 @@ class EvaluationCLITests(unittest.TestCase):
         cls.reference_model = namespace["CVEtoCWE_LoRa"](
             model_name=str(cls.base), num_cwe_classes=3, rank=3, alpha=6, hidden_dimension=5, dropout=.1,
         )
+        with torch.no_grad():
+            for name, parameter in cls.reference_model.named_parameters():
+                if name.endswith("lora.B.weight"):
+                    parameter.normal_(std=.03)
         cls.reference_model.eval()
         cls.checkpoint = {
             **cls.reference_model.model_config, "max_length": 16,
@@ -158,7 +192,8 @@ class EvaluationCLITests(unittest.TestCase):
             loaded = utils.load_experiment(self.paths["alpha"], torch.device("cpu"))
         self.assertFalse(loaded.model.training)
         self.assertTrue(all(p.dtype == torch.float32 for p in loaded.model.parameters()))
-        self.assertEqual(set(loaded.model.state_dict()), set(self.reference_model.state_dict()))
+        self.assertFalse(any(isinstance(module, utils.LoRa) for module in loaded.model.modules()))
+        self.assertFalse(any(parameter.requires_grad for parameter in loaded.model.parameters()))
         inputs = self.tokenizer(["short", "long text example"], padding=True, return_tensors="pt")
         with torch.inference_mode():
             torch.testing.assert_close(loaded.model(inputs["input_ids"], inputs["attention_mask"]), self.reference_model(inputs["input_ids"], inputs["attention_mask"]))
@@ -190,6 +225,43 @@ class EvaluationCLITests(unittest.TestCase):
         self.assertEqual((self.results / "validation.json").read_bytes(), before)
         self.assertIn("Macro metrics", self.stdout.getvalue())
         self.assertIn("Train P", self.stdout.getvalue())
+
+    def test_skip_train_never_loads_training_data_and_still_supports_test(self):
+        (self.data / "train_dataset.csv").unlink()
+        with patch.object(evaluation, "evaluate_split", side_effect=AssertionError("Training inference must be skipped")):
+            with self.unpinned_warning():
+                self.assertEqual(evaluation.main(self.args + ["--skip-train"]), 0, self.stderr.getvalue())
+        output = self.results / "validation.json"
+        results = json.loads(output.read_text())
+        self.assertEqual(list(results), ["alpha", "beta"])
+        for result in results.values():
+            self.assertIsNone(result["train"])
+            self.assertIsNone(result["data"]["train"])
+            self.assertEqual(result["validation"]["samples"], 4)
+        before = output.read_bytes()
+        self.assertEqual(evaluation.main(self.args + ["--report-only"]), 0)
+        with self.unpinned_warning():
+            self.assertEqual(test_command.main(["alpha", *self.args]), 0, self.stderr.getvalue())
+        self.assertEqual(output.read_bytes(), before)
+        self.assertIn("training evaluation was skipped", self.stdout.getvalue())
+        self.assertIn("--", self.stdout.getvalue())
+
+    def test_nonfinite_logits_are_rejected_even_when_sigmoid_is_finite(self):
+        class BadModel(torch.nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.value = value
+
+            def forward(self, input_ids, attention_mask):
+                return torch.full((len(input_ids), 3), self.value)
+
+        data = utils.load_split(self.data / "val_dataset.csv", self.checkpoint["label_ids"])
+        for value in (float("nan"), float("inf"), -float("inf")):
+            loaded = utils.LoadedExperiment(BadModel(value), self.tokenizer, self.checkpoint, torch.device("cpu"))
+            with self.assertRaisesRegex(ValueError, "non-finite logits"):
+                utils.predict_split(loaded, data, 3, "invalid fixture")
+            with self.assertRaisesRegex(ValueError, "non-finite logits"):
+                utils.evaluate_split(loaded, data, 3, .5, "invalid fixture")
 
     def test_test_command_uses_saved_threshold_and_only_test_csv(self):
         results = self.evaluate()

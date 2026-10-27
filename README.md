@@ -205,7 +205,7 @@ warning because their original base revision cannot be guaranteed.
 From the repository root, run:
 
 ```sh
-uv run --extra evaluation python evaluation.py
+uv run --extra evaluation python evaluation.py --skip-train
 uv run --extra evaluation python evaluation.py --report-only
 uv run --extra evaluation python test.py experiment_name
 ```
@@ -222,6 +222,22 @@ model evaluation mode. Precision, recall, and F1 are reported with micro,
 weighted, and macro averaging, including every checkpoint label. Undefined
 metrics are zero. These training metrics describe the restored checkpoint,
 unlike online training metrics accumulated while weights are changing.
+
+For faster model comparison, use `--skip-train`. It selects the threshold and
+computes validation metrics without reading, tokenizing, or evaluating the
+training split. Training metrics and their dataset fingerprint are saved as
+`null` and displayed as `--`; the test command works with either report format.
+Without this flag, training evaluation remains enabled. With an 80/10/10 split,
+skipping training removes about 89% of the examples evaluated by this command;
+actual elapsed-time savings depend on sequence lengths and loading overhead.
+
+Both scripts merge LoRA updates into the base linear weights in memory before
+inference, avoiding separate adapter computations on each batch. Checkpoint
+files are unchanged. Train/test metric counts remain on the inference device
+until each split finishes; validation scores are transferred to the CPU once.
+Threshold search uses score histograms rather than scanning every prediction
+101 times, retaining the same threshold grid and tie rule. Merging changes
+floating-point operation order, so tiny rounding differences are possible.
 
 Every evaluation run rebuilds `results/validation.json` from an empty mapping.
 Each experiment name maps to its selected threshold, checkpoint hash/settings,
