@@ -174,3 +174,74 @@ then, using the restored preprocessing. Keep the accompanying `.tokenizer/`
 directory with its checkpoint when moving it.
 
 The training-helper tests require PyTorch and are skipped when it is absent.
+
+## Compare saved models on validation data
+
+Install the optional inference dependencies (no training is performed):
+
+```sh
+uv sync --extra evaluation
+```
+
+Organize experiments under the repository's `results/` directory:
+
+```text
+results/
+  experiment_name/
+    saved_models/
+      model.best.pth
+      model.tokenizer/
+```
+
+Each experiment's `saved_models` directory must contain exactly one `.pth` or
+`.pt` checkpoint. Its tokenizer directory must have the name recorded in the
+checkpoint. Metrics logs and other files are ignored. The scripts support the
+LoRA/classifier checkpoints produced by these notebooks, using their saved
+architecture, label order, tokenizer, and maximum input length. The pretrained
+encoder is loaded separately from the local Hugging Face cache or downloaded
+when needed. Older checkpoints without a pinned encoder revision produce a
+warning because their original base revision cannot be guaranteed.
+
+From the repository root, run:
+
+```sh
+uv run --extra evaluation python evaluation.py
+uv run --extra evaluation python evaluation.py --report-only
+uv run --extra evaluation python test.py experiment_name
+```
+
+`evaluation.py` evaluates every immediate experiment directory containing
+`saved_models`, in name order. For each checkpoint, it predicts the validation
+split once and searches thresholds from 0.00 to 1.00 in increments of 0.01. It
+selects one threshold shared by all labels, maximizing validation weighted-F1;
+ties select the higher threshold. Predictions use `score >= threshold`.
+Threshold selection uses validation **examples**, not validation loss.
+
+The selected threshold is applied to both train and validation data in
+model evaluation mode. Precision, recall, and F1 are reported with micro,
+weighted, and macro averaging, including every checkpoint label. Undefined
+metrics are zero. These training metrics describe the restored checkpoint,
+unlike online training metrics accumulated while weights are changing.
+
+Every evaluation run rebuilds `results/validation.json` from an empty mapping.
+Each experiment name maps to its selected threshold, checkpoint hash/settings,
+dataset hashes/counts, and train/validation metrics. Writes are atomic after
+each completed experiment. If a later experiment fails, completed entries are
+preserved and the command exits with an error. Three comparison tables are
+printed, one per averaging method, each sorted by validation F1 descending.
+`--report-only` displays existing results without loading models or modifying
+that file.
+
+`test.py` evaluates only the named experiment on test data. It requires a saved
+validation result and rejects a changed checkpoint. It reuses the selected
+threshold without tuning on test data, prints the same nine aggregate metrics,
+and does not modify `validation.json`.
+
+Both commands accept `--results-dir`, `--data-dir`, `--batch-size` (default 32),
+and `--device` (`auto`, `cpu`, `cuda[:index]`, or `mps`). Default directories are
+relative to the scripts' repository, regardless of the working directory.
+Inference uses float32; automatic device selection prefers CUDA, then MPS, then
+CPU. Data files are `train_dataset.csv`, `val_dataset.csv`, and
+`test_dataset.csv`, with the existing dataset schema. Empty required splits and
+labels absent from the checkpoint mapping are rejected. Model artifacts and
+CSV files are never rewritten.
