@@ -13,3 +13,4 @@ synthetic/
 **/filtered.csv
 __pycache__/
 *.py[cod]
+results/
