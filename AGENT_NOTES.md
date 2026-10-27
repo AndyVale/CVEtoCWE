@@ -126,3 +126,9 @@ Use the existing git-log convention: `add: ...`, `update: ...`, or `fix: ...`, w
 - User confirms evaluation runs on their Mac GPU and most time is in the training pass. Added `--skip-train` as the fast comparison command; the default retains train+validation evaluation.
 - Implemented all three optimizations and backwards-compatible reporting of null training results. All 16 focused tests pass, including merged nonzero adapter predictions, threshold rounding immediately around grid boundaries, no-training-file evaluation, test threshold reuse, and delayed non-finite-logit rejection.
 - CPU component benchmarks on synthetic inputs: median threshold-search time for 17,194 x 130 scores decreased from 0.5667 s to 0.1346 s (4.21x), selecting the same threshold. A representative rank-12 768-to-2304 linear layer decreased from 2.811 ms to 2.127 ms (1.32x) after merging. These are component measurements, not end-to-end Mac GPU speedups. No full-dataset inference was run.
+
+## Validation report metadata cleanup (2026-10-27)
+
+- User requested removing redundant `label_ids` from validation JSON. Plan: omit only that output field; inference continues to use the mapping stored in each checkpoint. Existing reports remain readable. No local `results/validation.json` exists to clean up.
+- Verify with the existing JSON/report-only and saved-threshold test cases, then commit this small change. Preserve notebooks, checkpoints, and unrelated user files.
+- Removed the JSON field. Both existing targeted tests pass, covering report generation/readback and test evaluation using the saved threshold. No full-dataset evaluation was run.

@@ -57,7 +57,7 @@ def main(argv=None):
                     "checkpoint": {
                         "path": str(checkpoint_path.relative_to(args.results_dir)), "sha256": checkpoint_hash,
                         "config": {key: experiment.checkpoint.get(key) for key in CONFIG_KEYS},
-                        "label_ids": labels, "max_length": experiment.checkpoint["max_length"],
+                        "max_length": experiment.checkpoint["max_length"],
                         "resolved_model_revision": getattr(experiment.model.encoder.config, "_commit_hash", None),
                     },
                     "device": str(device), "precision": "float32",
