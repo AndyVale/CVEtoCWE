@@ -7,7 +7,7 @@ import sys
 
 from evaluation_utils import (
     CONFIG_KEYS, add_common_arguments, atomic_write_json, best_threshold,
-    discover_experiments, evaluate_scores, evaluate_split, load_experiment,
+    discover_experiments, evaluate_scores, evaluate_split, format_threshold, load_experiment,
     load_split, predict_split, print_comparison, read_results, select_device, sha256_file,
 )
 
@@ -17,6 +17,7 @@ def main(argv=None):
     add_common_arguments(parser)
     parser.add_argument("--report-only", action="store_true", help="Show validation.json without loading models or changing results")
     parser.add_argument("--skip-train", action="store_true", help="Evaluate validation only; do not load or evaluate training data")
+    parser.add_argument("--threshold-mode", choices=("global", "per-label"), default="global", help="One shared threshold (default) or a threshold for each label")
     args = parser.parse_args(argv)
     context = "setup"
     try:
@@ -41,7 +42,7 @@ def main(argv=None):
                 labels = experiment.checkpoint["label_ids"]
                 validation = load_split(args.data_dir / "val_dataset.csv", labels)
                 scores, targets = predict_split(experiment, validation, args.batch_size, f"{name}: validation")
-                threshold = best_threshold(targets, scores)
+                threshold = best_threshold(targets, scores, mode=args.threshold_mode)
                 validation_metrics = evaluate_scores(targets, scores, threshold)
                 del scores, targets
                 train_fingerprint = train_metrics = None
@@ -52,8 +53,8 @@ def main(argv=None):
                 if sha256_file(checkpoint_path) != checkpoint_hash:
                     raise ValueError("Checkpoint changed during evaluation; rerun with a stable checkpoint")
                 results[name] = {
-                    "threshold": threshold,
-                    "threshold_search": {"objective": "validation_weighted_f1", "start": 0.0, "stop": 1.0, "step": 0.01, "tie_break": "higher"},
+                    "threshold": threshold.tolist() if args.threshold_mode == "per-label" else threshold,
+                    "threshold_search": {"mode": args.threshold_mode, "objective": "validation_weighted_f1", "start": 0.0, "stop": 1.0, "step": 0.01, "tie_break": "higher"},
                     "checkpoint": {
                         "path": str(checkpoint_path.relative_to(args.results_dir)), "sha256": checkpoint_hash,
                         "config": {key: experiment.checkpoint.get(key) for key in CONFIG_KEYS},
@@ -65,7 +66,7 @@ def main(argv=None):
                     "train": train_metrics, "validation": validation_metrics,
                 }
                 atomic_write_json(output_path, results)
-                print(f"{name}: threshold {threshold:.2f}, validation weighted F1 {validation_metrics['weighted']['f1']:.4f}", file=sys.stderr)
+                print(f"{name}: threshold {format_threshold(threshold)}, validation weighted F1 {validation_metrics['weighted']['f1']:.4f}", file=sys.stderr)
             finally:
                 del experiment
                 gc.collect()

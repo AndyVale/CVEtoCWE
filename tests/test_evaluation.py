@@ -93,6 +93,38 @@ class MetricTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 utils.best_threshold(labels, scores)
 
+    def test_per_label_thresholds_match_brute_force_and_improve_weighted_f1(self):
+        labels = np.array([[1, 1, 0], [1, 1, 0], [0, 0, 0], [0, 0, 0]], dtype=np.int8)
+        for dtype in (np.float32, np.float64):
+            scores = np.array([[.2, .8, .3], [.3, .9, .4], [.1, .7, .5], [0, .6, .6]], dtype=dtype)
+            threshold = utils.best_threshold(labels, scores, mode="per-label")
+            np.testing.assert_array_equal(threshold, [.2, .8, 1])
+            per_label_f1 = np.array([
+                precision_recall_fscore_support(labels, scores >= step / 100, average=None, zero_division=0)[2]
+                for step in range(101)
+            ])
+            reference = [np.flatnonzero(per_label_f1[:, index] == per_label_f1[:, index].max())[-1] / 100 for index in range(3)]
+            np.testing.assert_array_equal(threshold, reference)
+            selected = utils.evaluate_scores(labels, scores, threshold)
+            global_scores = utils.evaluate_scores(labels, scores, utils.best_threshold(labels, scores))
+            self.assertEqual(selected["weighted"]["f1"], 1)
+            self.assertGreater(selected["weighted"]["f1"], global_scores["weighted"]["f1"])
+
+    def test_vector_thresholds_keep_float32_boundary_comparisons(self):
+        scores = np.array([[.29, .57, .73], [.28, .56, .72]], dtype=np.float32)
+        labels = np.array([[1, 1, 1], [0, 0, 0]], dtype=np.int8)
+        for threshold in ([.29, .57, .73], np.array([.29, .57, .73], dtype=np.float64)):
+            metrics = utils.evaluate_scores(labels, scores, threshold)
+            for average in utils.AVERAGES:
+                self.assertEqual(metrics[average]["f1"], 1)
+
+    def test_threshold_validation_rejects_invalid_vectors(self):
+        for threshold in ([], [[.2, .3, .4]], [.2, .3], [.2, .3, np.nan], [.2, .3, np.inf], [.2, -.1, .3], [.2, .3, 1.1]):
+            with self.assertRaises(ValueError):
+                utils.validate_threshold(threshold, 3)
+        self.assertEqual(utils.validate_threshold(.5, 3), .5)
+        np.testing.assert_array_equal(utils.validate_threshold([.2, .5, .8], 3), [.2, .5, .8])
+
 
 @unittest.skipUnless(HAS_STACK, "Install the evaluation extra to run inference checks")
 class EvaluationCLITests(unittest.TestCase):
@@ -202,9 +234,9 @@ class EvaluationCLITests(unittest.TestCase):
         scores, labels = utils.predict_split(loaded, data, 3, "fixture")
         order = sorted(range(len(data.descriptions)), key=lambda i: len(self.tokenizer(data.descriptions[i])["input_ids"]))
         np.testing.assert_array_equal(labels, data.targets[order])
-        threshold = .4
-        streamed = utils.evaluate_split(loaded, data, 3, threshold, "fixture")
-        self.assertEqual(streamed, utils.evaluate_scores(labels, scores, threshold))
+        for threshold in (.4, [.35, .6, .7], scores[0].astype(np.float64)):
+            streamed = utils.evaluate_split(loaded, data, 3, threshold, "fixture")
+            self.assertEqual(streamed, utils.evaluate_scores(labels, scores, threshold))
 
     def test_evaluation_rebuilds_json_and_report_only_is_read_only(self):
         (self.results / "validation.json").write_text('{"obsolete": {}}')
@@ -277,6 +309,35 @@ class EvaluationCLITests(unittest.TestCase):
         self.assertEqual((self.results / "validation.json").read_bytes(), before)
         self.assertIn("threshold: 0.91", self.stdout.getvalue())
         self.assertIn("Precision", self.stdout.getvalue())
+
+    def test_per_label_cli_persists_vector_and_test_reuses_checkpoint_order(self):
+        with self.unpinned_warning():
+            self.assertEqual(evaluation.main(self.args + ["--threshold-mode", "per-label"]), 0, self.stderr.getvalue())
+        output = self.results / "validation.json"
+        results = json.loads(output.read_text())
+        for result in results.values():
+            self.assertIsInstance(result["threshold"], list)
+            self.assertEqual(len(result["threshold"]), 3)
+            self.assertEqual(result["threshold_search"]["mode"], "per-label")
+            self.assertEqual(result["train"]["samples"], 4)
+        before = output.read_bytes()
+        self.assertEqual(evaluation.main(self.args + ["--report-only"]), 0)
+        (self.data / "train_dataset.csv").unlink()
+        (self.data / "val_dataset.csv").unlink()
+        with patch.object(test_command, "evaluate_split", wraps=utils.evaluate_split) as evaluate:
+            with self.unpinned_warning():
+                self.assertEqual(test_command.main(["alpha", *self.args]), 0, self.stderr.getvalue())
+        np.testing.assert_array_equal(evaluate.call_args.args[3], results["alpha"]["threshold"])
+        self.assertEqual(output.read_bytes(), before)
+        self.assertIn("threshold: per-label", self.stdout.getvalue())
+
+    def test_test_command_rejects_saved_vector_with_wrong_label_count(self):
+        results = self.evaluate()
+        results["alpha"]["threshold"] = [.2, .3]
+        utils.atomic_write_json(self.results / "validation.json", results)
+        with self.unpinned_warning():
+            self.assertEqual(test_command.main(["alpha", *self.args]), 1)
+        self.assertIn("expected 3 in checkpoint label order", self.stderr.getvalue())
 
     def test_missing_validation_entry_and_changed_checkpoint_fail_before_loading(self):
         with patch.object(test_command, "load_experiment", side_effect=AssertionError("Must not load")):

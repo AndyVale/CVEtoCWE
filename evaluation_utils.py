@@ -291,7 +291,9 @@ def metrics_from_counts(counts):
     }
 
 
-def best_threshold(labels, scores):
+def best_threshold(labels, scores, mode="global"):
+    if mode not in {"global", "per-label"}:
+        raise ValueError("Threshold mode must be global or per-label")
     labels, scores = np.asarray(labels), np.asarray(scores)
     if labels.ndim != 2 or labels.shape != scores.shape or not labels.size:
         raise ValueError("Threshold search requires nonempty, matching 2D targets and scores")
@@ -312,16 +314,42 @@ def best_threshold(labels, scores):
     per_label_f1 = np.divide(
         2 * true_positive, denominator, out=np.zeros_like(denominator, dtype=np.float64), where=denominator != 0,
     )
+    if mode == "per-label":
+        # Maximizing every label's F1 also maximizes their support-weighted mean.
+        # Reversing the grid makes argmax select the higher threshold on ties.
+        return (100 - per_label_f1[::-1].argmax(axis=0)) / 100
     weighted_f1 = (per_label_f1 * support).sum(axis=1) / max(int(support.sum()), 1)
     # Ascending grid; exact ties select the higher threshold.
     return int(np.flatnonzero(weighted_f1 == weighted_f1.max())[-1]) / 100
 
 
+def validate_threshold(threshold, num_labels=None):
+    values = np.asarray(threshold, dtype=np.float64)
+    if values.ndim > 1 or not values.size:
+        raise ValueError("Threshold must be a scalar or a nonempty one-dimensional vector")
+    if values.ndim == 1 and num_labels is not None and len(values) != num_labels:
+        raise ValueError(f"Threshold vector has {len(values)} entries; expected {num_labels} in checkpoint label order")
+    if not np.isfinite(values).all() or ((values < 0) | (values > 1)).any():
+        raise ValueError("Threshold values must be finite and in [0, 1]")
+    return float(values) if values.ndim == 0 else values
+
+
+def format_threshold(threshold):
+    return f"{float(threshold):.2f}" if np.ndim(threshold) == 0 else "per-label"
+
+
 def evaluate_scores(labels, scores, threshold):
+    scores = np.asarray(scores)
+    dtype = scores.dtype if np.issubdtype(scores.dtype, np.floating) else np.float64
+    threshold = np.asarray(validate_threshold(threshold, scores.shape[1]), dtype=dtype)
     return {"samples": len(labels), **metrics_from_counts(confusion_counts(labels, scores >= threshold))}
 
 
 def evaluate_split(experiment, data, batch_size, threshold, description):
+    threshold = torch.as_tensor(
+        validate_threshold(threshold, len(experiment.checkpoint["label_ids"])),
+        dtype=torch.float32, device=experiment.device,
+    )
     counts = torch.zeros((3, len(experiment.checkpoint["label_ids"])), dtype=torch.int64, device=experiment.device)
     samples = 0
     for scores, labels in _prediction_batches(experiment, data, batch_size, description):
@@ -381,7 +409,7 @@ def print_comparison(results):
             for split in ("train", "validation"):
                 metrics = result.get(split)
                 values.extend(f"{metrics[average][metric]:.4f}" if metrics else "--" for metric in ("precision", "recall", "f1"))
-            rows.append([name, f"{result['threshold']:.2f}", *values])
+            rows.append([name, format_threshold(result["threshold"]), *values])
         print_table(f"{average.title()} metrics — sorted by validation F1", [
             "Model", "Threshold", "Train P", "Train R", "Train F1", "Val P", "Val R", "Val F1",
         ], rows)
@@ -390,7 +418,7 @@ def print_comparison(results):
 
 
 def print_test_metrics(name, threshold, metrics):
-    print(f"\nModel: {name}; threshold: {threshold:.2f}; test examples: {metrics['samples']:,}")
+    print(f"\nModel: {name}; threshold: {format_threshold(threshold)}; test examples: {metrics['samples']:,}")
     print_table("Test metrics", ["Average", "Precision", "Recall", "F1"], [
         [average, *(f"{metrics[average][metric]:.4f}" for metric in ("precision", "recall", "f1"))]
         for average in AVERAGES

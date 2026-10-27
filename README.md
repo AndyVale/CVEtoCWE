@@ -217,6 +217,24 @@ selects one threshold shared by all labels, maximizing validation weighted-F1;
 ties select the higher threshold. Predictions use `score >= threshold`.
 Threshold selection uses validation **examples**, not validation loss.
 
+To select a separate threshold for every CWE, use:
+
+```sh
+uv run --extra evaluation python evaluation.py --skip-train --threshold-mode per-label
+```
+
+Each label's F1 is maximized independently on the same 0.01 grid. This also
+maximizes validation weighted-F1 because label supports are fixed. Higher
+thresholds win ties; labels without validation positives therefore receive
+1.00. Per-label thresholds can overfit rare validation labels, so improvement
+on validation does not guarantee improvement on test.
+
+In per-label mode, the JSON `threshold` value is a vector in the checkpoint's
+label order; no separate label-ID list is written. Reports display `per-label`,
+and `test.py` automatically validates and reuses the saved vector. Global mode
+remains the default, and older scalar-threshold reports remain compatible.
+As with global mode, a new evaluation rebuilds `validation.json`.
+
 The selected threshold is applied to both train and validation data in
 model evaluation mode. Precision, recall, and F1 are reported with micro,
 weighted, and macro averaging, including every checkpoint label. Undefined
